@@ -26,7 +26,7 @@ assert not any(name == 'maya' or name.startswith('maya.') for name in sys.module
 counts = collections.Counter(str(p.GetTypeName()) for p in stage.Traverse())
 assert counts['RigExecSkinMover'] == 7
 assert counts['RigExecSingleChainIkConstraint'] == 12
-assert counts['RigExecNurbsSurfacePin'] == 7
+assert sum(1 for p in stage.Traverse() if p.GetCustomDataByKey('maya:pin')) == 7
 assert counts['RigExecDeltaMushMover'] == 1
 meshes = [p for p in stage.Traverse() if p.IsA(UsdGeom.Mesh) and p.GetAttribute('maya:skinCluster')]
 body = next(p for p in meshes if (p.GetCustomDataByKey('maya:name') or '').endswith('|rhino_body_geo_Shape'))

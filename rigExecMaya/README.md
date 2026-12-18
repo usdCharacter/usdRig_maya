@@ -73,7 +73,8 @@ copy stays free for interactive edits.
 - Maya 2027 and its devkit (`devkitBase`). On Windows the Maya install
   itself carries the `include/` and `lib/` the build needs.
 - A built usdRig checkout. The plug-in compiles in its runtime sources
-  (`libs/rigExecRuntime`, `libs/rigExecBinary`), and loading a rig runs its
+  (`libs/rigExecRuntime`, `libs/rigExecBinary`) and the built-in op libraries
+  the runtime calls, as that build lists them, and loading a rig runs its
   `bin/_env.bat` (or `_env.sh`), its `rigexec` module and its `rigExecBake`
   tool. By default this is `../usdRig` beside this sidecar; set
   `RIGEXEC_ROOT` to use another.

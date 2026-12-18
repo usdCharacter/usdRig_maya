@@ -1,6 +1,7 @@
 #include "translator.h"
-#include "rigExecRigging/rigBuilder.h"
-#include "rigExecRigging/schemaAuthoring.h"
+#include "nativeNodes.h"
+#include "rigExecAuthoring/rigBuilder.h"
+#include "rigExecAuthoring/schemaAuthoring.h"
 #include "pxr/base/gf/rotation.h"
 #include "pxr/base/gf/quatd.h"
 #include "pxr/base/gf/vec2f.h"
@@ -262,6 +263,8 @@ public:
     std::string source;
     UsdStageRefPtr stage=UsdStage::CreateInMemory();
     RigExecRigBuilder rig=RigExecRigBuilder::Create(stage);
+    NativeNodes native{stage};
+    using Channel=std::function<NativeNumber(int,const std::string &)>;
     std::vector<int> parent,state;
     std::vector<std::string> full;
     std::vector<SdfPath> dag,geometry;
@@ -270,34 +273,16 @@ public:
     std::set<int> translated;
     std::map<int,UsdShadeMaterial> materials;
     struct SkinLayout { std::vector<SdfPath> providers; std::vector<int> indices; std::vector<float> weights; int slots=1,method=0; };
-    // Attachment triangles read only their weighted influences. Retaining
-    // the entire mesh palette makes a head edit invalidate unrelated pins
-    // throughout the body and evaluates thousands of unused matrices.
-    static void CompactSkinPalette(SkinLayout *layout) {
-        if(layout->indices.size()!=layout->weights.size())throw std::runtime_error("invalid attachment skin layout");
-        std::set<int> used;
-        for(size_t j=0;j<layout->indices.size();++j)if(layout->weights[j]!=0) {
-            int index=layout->indices[j];
-            if(index<0 || size_t(index)>=layout->providers.size())throw std::runtime_error("invalid attachment influence index");
-            used.insert(index);
-        }
-        if(used.empty()) {
-            if(layout->providers.empty())return;
-            used.insert(0); // Keep zero-weight layout valid; points pass through.
-        }
-        std::map<int,int> remap;std::vector<SdfPath> providers;
-        for(int index:used) {remap[index]=int(providers.size());providers.push_back(layout->providers[index]);}
-        for(size_t j=0;j<layout->indices.size();++j)layout->indices[j]=layout->weights[j]==0?0:remap.at(layout->indices[j]);
-        layout->providers=std::move(providers);
-    }
     std::map<int,SkinLayout> skinLayouts;
     std::map<int,SkinLayout> loftLayouts;
+    std::map<int,std::vector<NativeNumber>> loftSpans;
     std::map<int,SdfPath> skinMovers,filterMovers;
+    // The dual-quaternion layer of a weight-blended skinCluster.
+    std::map<int,SdfPath> skinBlendMovers;
     std::map<int,int> meshInputs;
     std::map<int,GfMatrix4d> geometryMatrices;
     struct ScalarDestination { int node; std::string attribute; SdfPath destination; };
     std::vector<ScalarDestination> scalarDestinations;
-    std::vector<ScalarDestination> scalarReads;
     std::set<std::pair<int,char>> absoluteScales;
     std::map<int,std::pair<SdfPath,int>> constraintOutputs;
     std::map<int,SdfPath> constraintRotationSources;
@@ -717,12 +702,7 @@ public:
             int control=parent[railNodes[rail]];
             auto provider=RigExecSchemaPrim::Define(stage,SdfPath("/Rig/BindFrames").AppendChild(TfToken("loft_"+std::to_string(index)+"_"+std::to_string(rail))),TfToken("RigExecJoint"));
             provider.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));provider.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
-            auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("loftFrame_"+std::to_string(index)+"_"+std::to_string(rail))),TfToken("RigExecMayaSkinInfluence"));
-            native.CreateAttribute(TfToken("inputs:inverseBind"),SdfValueTypeNames->Matrix4d).Set(GfMatrix4d(1));
-            native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(control));
-            native.CreateAttribute(TfToken("inputs:bindPivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-            native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[control]});native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[control]});
-            auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);provider.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
+            native.Drive(provider.GetPrim(),native.Product({Times(Translation(-Pivot(control))),FrameOf(dag[control])}));
             layout.providers.push_back(provider.GetPath());layout.indices.push_back(int(rail));layout.indices.push_back(int(rail));layout.weights.push_back(1);layout.weights.push_back(1);
         }
         loftLayouts[index]=layout;translated.insert(index);translated.insert(source);
@@ -737,40 +717,91 @@ public:
         if(!loftLayouts.count(sourceSurface) && (skin<0 || !skinLayouts.count(skin) || skinLayouts[skin].method!=0)) return false;
         const auto &layout=loftLayouts.count(sourceSurface) ? loftLayouts.at(sourceSurface) : skinLayouts.at(skin);
         auto surface=UsdGeomNurbsPatch(stage->GetPrimAtPath(geometry[sourceSurface]));
-        auto pin=stage->DefinePrim(path,TfToken("RigExecNurbsSurfacePin"));
-        auto set=[&](const char *name,const SdfValueTypeName &type,const auto &value){pin.CreateAttribute(TfToken(name),type).Set(value);};
-        auto copy=[&](const char *to,UsdAttribute from){VtValue value;from.Get(&value);pin.CreateAttribute(TfToken(to),from.GetTypeName()).Set(value);};
-        VtVec3fArray raw;surface.GetPointsAttr().Get(&raw);std::vector<GfVec3d> points(raw.begin(),raw.end());
-        set("inputs:points",SdfValueTypeNames->Double3Array,Vt(points));
-        auto chord=surface.GetPrim().GetCustomDataByKey(TfToken("maya:loftChordLength"));
-        set("inputs:loftChordLength",SdfValueTypeNames->Bool,chord.IsHolding<bool>() && chord.UncheckedGet<bool>());
-        auto axis=surface.GetPrim().GetCustomDataByKey(TfToken("maya:loftTangentAxis"));
-        set("inputs:loftTangentAxis",SdfValueTypeNames->Int,axis.IsHolding<int>() ? axis.UncheckedGet<int>() : -1);
-        copy("inputs:rationalWeights",surface.GetPointWeightsAttr());copy("inputs:uKnots",surface.GetUKnotsAttr());copy("inputs:vKnots",surface.GetVKnotsAttr());
-        copy("inputs:uCount",surface.GetUVertexCountAttr());copy("inputs:vCount",surface.GetVVertexCountAttr());
-        int uo=0,vo=0;surface.GetUOrderAttr().Get(&uo);surface.GetVOrderAttr().Get(&vo);
-        set("inputs:uDegree",SdfValueTypeNames->Int,uo-1);set("inputs:vDegree",SdfValueTypeNames->Int,vo-1);
+        VtVec3fArray raw;surface.GetPointsAttr().Get(&raw);const std::vector<GfVec3d> points(raw.begin(),raw.end());
+        VtDoubleArray rational,uk,vk;surface.GetPointWeightsAttr().Get(&rational);surface.GetUKnotsAttr().Get(&uk);surface.GetVKnotsAttr().Get(&vk);
+        int un=0,vn=0,ud=0,vd=0;surface.GetUVertexCountAttr().Get(&un);surface.GetVVertexCountAttr().Get(&vn);
+        surface.GetUOrderAttr().Get(&ud);surface.GetVOrderAttr().Get(&vd);--ud;--vd;
+        if(un<2 || vn<2 || points.size()!=size_t(un)*vn || uk.size()!=size_t(un+ud+1) || vk.size()!=size_t(vn+vd+1))throw std::runtime_error("invalid NURBS surface layout: "+full[sourceSurface]);
         GfVec2d ur,vr;surface.GetURangeAttr().Get(&ur);surface.GetVRangeAttr().Get(&vr);
-        set("inputs:u",SdfValueTypeNames->Double,normalized ? ur[0]+u*(ur[1]-ur[0]) : u);
-        set("inputs:v",SdfValueTypeNames->Double,normalized ? vr[0]+v*(vr[1]-vr[0]) : v);
-        set("inputs:normalAxis",SdfValueTypeNames->Int,normal);set("inputs:tangentAxis",SdfValueTypeNames->Int,tangent);
-        set("inputs:jointIndices",SdfValueTypeNames->IntArray,Vt(layout.indices));set("inputs:jointWeights",SdfValueTypeNames->FloatArray,Vt(layout.weights));
-        set("inputs:elementSize",SdfValueTypeNames->Int,layout.slots);
-        GfMatrix4d local(1);
-        if(localChannels)local=Translation(Pivot(target))*MayaLocal(target);
-        else local=Translation(Pivot(target));
-        set("inputs:local",SdfValueTypeNames->Matrix4d,local);
-        set("inputs:parentPivot",SdfValueTypeNames->Double3,Pivot(parent[target]));
-        pin.CreateRelationship(TfToken("rigExec:influences")).SetTargets(layout.providers);
-        SdfPathVector poseInputs(layout.providers.begin(),layout.providers.end());
-        if(parent[target]>=0) {
-            pin.CreateRelationship(TfToken("rigExec:parent")).SetTargets({dag[parent[target]]});
-            poseInputs.push_back(dag[parent[target]]);
+        u=std::clamp(normalized?ur[0]+u*(ur[1]-ur[0]):u,uk[ud],uk[un]);v=std::clamp(normalized?vr[0]+v*(vr[1]-vr[0]):v,vk[vd],vk[vn]);
+        // Evaluate the one-sided derivative at a clamped upper endpoint.
+        if(u==uk[un])u=std::nextafter(u,uk[ud]);
+        if(v==vk[vn])v=std::nextafter(v,vk[vd]);
+        std::array<std::vector<double>,3> rows;double w=0,wu=0,wv=0;
+        for(int i=0;i<un;++i)for(int j=0;j<vn;++j) {
+            const double rw=rational.empty()?1:rational[size_t(i)*vn+j],bu=Basis(i,ud,u,uk),bv=Basis(j,vd,v,vk);
+            rows[0].push_back(Derivative(i,ud,u,uk)*bv*rw);rows[1].push_back(bu*Derivative(j,vd,v,vk)*rw);rows[2].push_back(bu*bv*rw);
+            wu+=rows[0].back();wv+=rows[1].back();w+=rows[2].back();
         }
-        pin.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(poseInputs);
-        auto output=pin.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);
-        stage->GetPrimAtPath(dag[target]).GetAttribute(TfToken("posed:space")).SetConnections({output.GetPath()});
+        if(std::abs(w)<1e-12)throw std::runtime_error("degenerate NURBS surface weight: "+full[sourceSurface]);
+        for(size_t k=0;k<points.size();++k) {const double b=rows[2][k]/w;rows[0][k]=(rows[0][k]-b*wu)/w;rows[1][k]=(rows[1][k]-b*wv)/w;rows[2][k]=b;}
+        GfMatrix4d longitudinal(0.0);
+        // Joint-driven loft rails can coincide in the initial pose seed, before
+        // their point constraints run. Their longitudinal joint axis supplies
+        // the limiting tangent: weighed far below the surface derivative, it
+        // decides only when that vanishes.
+        const auto axis=surface.GetPrim().GetCustomDataByKey(TfToken("maya:loftTangentAxis"));
+        if(axis.IsHolding<int>() && axis.UncheckedGet<int>()>=0 && axis.UncheckedGet<int>()<3 && !layout.providers.empty()) {
+            longitudinal[0][axis.UncheckedGet<int>()]=1e-5;for(auto &k:rows[0])k*=1e3;
+        }
+        // Two rails parameterize alike either way; with more, the live rail
+        // spacing moves the inner knots.
+        const auto chord=surface.GetPrim().GetCustomDataByKey(TfToken("maya:loftChordLength"));
+        const auto skinned=un>2 && chord.IsHolding<bool>() && chord.UncheckedGet<bool>()?
+            ChordLoft(sourceSurface,points,layout,un,vn,u,v,longitudinal):native.SkinnedRows(points,layout.providers,layout.indices,layout.weights,layout.slots,rows,longitudinal);
+        Attach(target,path,skinned,normal,tangent,localChannels?Translation(Pivot(target))*MayaLocal(target):Translation(Pivot(target)));
         return true;
+    }
+    // Rows (tangent, second tangent, position) of a linear loft whose knots are
+    // the live distances between its rails. Each span joins two rails linearly,
+    // so the point at length s is the first rail plus, per span, the part of it
+    // that s has covered.
+    NativeMatrix ChordLoft(int surface,const std::vector<GfVec3d> &points,const SkinLayout &layout,int rails,int across,double u,double v,const GfMatrix4d &longitudinal) {
+        std::vector<NativeMatrix> position,second;
+        auto &spans=loftSpans[surface];std::vector<NativeMatrix> starts;
+        for(int rail=0;rail<rails;++rail) {
+            std::array<std::vector<double>,3> rows;for(auto &row:rows)row.assign(points.size(),0);
+            const size_t first=size_t(rail)*across;rows[0][first]=1;rows[1][first]=-1;rows[1][first+1]=1;rows[2][first]=1-v;rows[2][first+1]=v;
+            const auto frame=native.SkinnedRows(points,layout.providers,layout.indices,layout.weights,layout.slots,rows);
+            auto row=[&](int index) {GfMatrix4d pick(0.0);pick[3][index]=1;return native.Position(native.Product({Times(pick),Times(frame)}));};
+            if(spans.size()+1<size_t(rails))starts.push_back(row(0));
+            second.push_back(row(1));position.push_back(native.Position(frame));
+        }
+        for(size_t rail=1;rail<starts.size();++rail)spans.push_back(native.Distance(starts[rail-1],starts[rail]));
+        NativeNumber total;for(const auto &span:spans)total=native.Math(NativeOp::MultiplyAdd,total,{{},1},span);
+        auto place=position[0],side=second[0];NativeMatrix tangent;
+        auto left=native.Math(NativeOp::MultiplyAdd,total,{{},u});NativeNumber inside{{},1};
+        for(int span=0;span+1<rails;++span) {
+            const auto covered=native.Math(NativeOp::Clamp01,native.Math(NativeOp::Divide,left,spans[span]));
+            const auto along=native.Difference(position[span+1],position[span]);
+            place=native.Product({Times(place),Times(native.Scaled(along,covered))});
+            side=native.Product({Times(side),Times(native.Scaled(native.Difference(second[span+1],second[span]),covered))});
+            NativeNumber beyond;
+            if(span+2<rails) {left=native.Math(NativeOp::MultiplyAdd,spans[span],{{},-1},left);beyond=native.Math(NativeOp::AtLeast,left,{});}
+            tangent=native.Product({Times(tangent),Times(native.Scaled(along,native.Math(NativeOp::MultiplyAdd,beyond,{{},-1},inside)))});inside=beyond;
+        }
+        GfMatrix4d rows[3]={GfMatrix4d(0.0),GfMatrix4d(0.0),GfMatrix4d(0.0)};rows[0][0][3]=longitudinal==GfMatrix4d(0.0)?1:1e3;rows[1][1][3]=rows[2][3][3]=1;
+        SdfPathVector providers{native.Provider(tangent),native.Provider(side),native.Provider(place)};VtMatrix4dArray binds{rows[0],rows[1],rows[2]};
+        if(longitudinal!=GfMatrix4d(0.0)) {providers.push_back(layout.providers.front());binds.push_back(longitudinal);}
+        return native.Sum(providers,binds);
+    }
+    // Cox-de Boor basis and its analytic derivative, using full clamped knots.
+    template<class K> static double Basis(int i,int degree,double parameter,const K &knots) {
+        if(degree==0)return parameter>=knots[i] && parameter<knots[i+1]?1:0;
+        const double a=knots[i+degree]-knots[i],b=knots[i+degree+1]-knots[i+1];
+        return (a>0?(parameter-knots[i])/a*Basis(i,degree-1,parameter,knots):0)+(b>0?(knots[i+degree+1]-parameter)/b*Basis(i+1,degree-1,parameter,knots):0);
+    }
+    template<class K> static double Derivative(int i,int degree,double parameter,const K &knots) {
+        if(degree==0)return 0;
+        const double a=knots[i+degree]-knots[i],b=knots[i+degree+1]-knots[i+1];
+        return (a>0?degree/a*Basis(i,degree-1,parameter,knots):0)-(b>0?degree/b*Basis(i+1,degree-1,parameter,knots):0);
+    }
+    // Poses the target at `local` in the frame whose tangent, second tangent
+    // and position are the rows of `surface`.
+    void Attach(int target,const SdfPath &path,const NativeMatrix &surface,int normal,int tangent,const GfMatrix4d &local) {
+        const auto posed=native.Product({Times(local),Times(native.OrthonormalFrame(surface,normal,tangent)),Times(Translation(-Pivot(parent[target]))),FrameOf(parent[target]<0?SdfPath():dag[parent[target]])});
+        const auto prim=stage->GetPrimAtPath(dag[target]);native.Drive(prim,posed);
+        prim.SetCustomDataByKey(TfToken("maya:pin"),VtValue(path.GetName()));
     }
     bool MeshPin(int sourceMesh,int target,const SdfPath &path,double u,double v,
                  int normal,int tangent,const GfMatrix4d *reference=nullptr,
@@ -850,23 +881,11 @@ public:
             offset.SetRotate(GfSlerp(rotationOffset,GfQuatd(1),delta.ExtractRotationQuat()));
             offset.SetTranslateOnly(delta.ExtractTranslation()*translationOffset);
         }
-        auto pin=stage->DefinePrim(path,TfToken("RigExecMeshPin"));
-        auto set=[&](const char *name,const SdfValueTypeName &type,const auto &value){pin.CreateAttribute(TfToken(name),type).Set(value);};
-        SkinLayout sampled{layout.providers,ids,weights,layout.slots,layout.method};CompactSkinPalette(&sampled);
-        set("inputs:points",SdfValueTypeNames->Double3Array,Vt(points));
-        set("inputs:jointIndices",SdfValueTypeNames->IntArray,Vt(sampled.indices));set("inputs:jointWeights",SdfValueTypeNames->FloatArray,Vt(sampled.weights));
-        set("inputs:elementSize",SdfValueTypeNames->Int,layout.slots);set("inputs:barycentric",SdfValueTypeNames->Double3,bary);
-        set("inputs:tangentWeights",SdfValueTypeNames->Double3,tw);
-        set("inputs:normalAxis",SdfValueTypeNames->Int,normal);set("inputs:tangentAxis",SdfValueTypeNames->Int,tangent);
-        GfMatrix4d local=Translation(Pivot(target))*MayaLocal(target);
-        set("inputs:local",SdfValueTypeNames->Matrix4d,local);set("inputs:offset",SdfValueTypeNames->Matrix4d,offset);
-        set("inputs:parentPivot",SdfValueTypeNames->Double3,Pivot(parent[target]));
-        pin.CreateRelationship(TfToken("rigExec:influences")).SetTargets(sampled.providers);
-        SdfPathVector poseInputs(sampled.providers.begin(),sampled.providers.end());
-        if(parent[target]>=0) {pin.CreateRelationship(TfToken("rigExec:parent")).SetTargets({dag[parent[target]]});poseInputs.push_back(dag[parent[target]]);}
-        pin.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(poseInputs);
-        auto output=pin.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);
-        stage->GetPrimAtPath(dag[target]).GetAttribute(TfToken("posed:space")).SetConnections({output.GetPath()});
+        // The tangent is a*(p1-p0)+b*(p2-p0); a second edge combination turned
+        // a quarter in those coordinates spans the plane with the same normal.
+        const double a=tw[1],b=tw[2];
+        const std::array<std::vector<double>,3> rows{{{tw[0],a,b},{b-a,-b,a},{bary[0],bary[1],bary[2]}}};
+        Attach(target,path,native.SkinnedRows(points,layout.providers,ids,weights,layout.slots,rows),normal,tangent,Translation(Pivot(target))*MayaLocal(target)*offset);
         return true;
     }
     void SurfacePins() {
@@ -1347,17 +1366,16 @@ public:
         if(constraintRotationSources.count(index))return constraintRotationSources.at(index);
         const auto path=SdfPath("/Rig/BindFrames").AppendChild(TfToken("constraintRotation_"+std::to_string(index)));
         auto frame=RigExecSchemaPrim::Define(stage,path,TfToken("RigExecControl"));frame.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));frame.SetAttribute(TfToken("guide:displayOpacity"),VtValue(0.0f));
-        auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(path.GetNameToken()),TfToken("RigExecMayaMatrixSpace"));
-        native.CreateAttribute(TfToken("inputs:mode"),SdfValueTypeNames->Int).Set(4);
-        native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));native.CreateAttribute(TfToken("inputs:sourceParentPivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-        native.CreateAttribute(TfToken("inputs:sourceOffsetInverse"),SdfValueTypeNames->Matrix4d).Set(GfMatrix4d(1));
-        native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[index]});native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[index]});
-        for(int axis=0;axis<3;++axis) {
-            const auto name=std::string("s")+"xyz"[axis];auto attr=native.CreateAttribute(TfToken("inputs:"+name),SdfValueTypeNames->Double);attr.Set(Vector(scene.nodes[index],"s","scale",GfVec3d(1))[axis]);scalarReads.push_back({index,name,attr.GetPath()});
-        }
-        if(parent[index]>=0) {native.CreateRelationship(TfToken("rigExec:sourceParent")).SetTargets({dag[parent[index]]});native.GetRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[index],dag[parent[index]]});native.GetAttribute(TfToken("inputs:sourceParentPivot")).Set(Pivot(parent[index]));}
-        auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);frame.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
         constraintRotationSources[index]=path;return path;
+    }
+    // The rotation a Maya constraint reads: the source's world axes without its
+    // own scale, so a mirrored source keeps its local rotation.
+    void ConstraintRotation(int index,const SdfPath &path,const Channel &channel) {
+        const auto scale=Vector(scene.nodes[index],"s","scale",GfVec3d(1));
+        const double sign=world[index].GetDeterminant()*scale[0]*scale[1]*scale[2]<0?-1:1;
+        GfMatrix4d flip(1);flip.SetScale(sign);
+        const auto unscaled=native.Product({Times(flip),Times(native.Inverse(native.ScaleMatrix({channel(index,"sx"),channel(index,"sy"),channel(index,"sz")}))),FrameOf(dag[index])});
+        native.Drive(stage->GetPrimAtPath(path),native.OrthonormalFrame(unscaled,2,0));
     }
     void Constraints() {
         for(size_t i=0;i<scene.nodes.size();++i) {
@@ -1425,6 +1443,12 @@ public:
                 auto aim=Vector(n,"a","aimVector",GfVec3d(1,0,0));
                 auto up=Vector(n,"u","upVector",GfVec3d(0,1,0));
                 auto worldUp=Vector(n,"wu","worldUpVector",GfVec3d(0,1,0));
+                // Maya turns by the offset before aiming, while the engine adds
+                // its offset to the aimed Euler angles. Turning the two local
+                // vectors back by the offset aims the same frame.
+                offset*=scene.angularUnit=="rad" ? 180.0/3.14159265358979323846 : 1;
+                const auto unturned=Rotation(offset,0).GetTranspose();
+                aim=unturned.TransformDir(aim);up=unturned.TransformDir(up);
                 c.SetAimVector(aim[0],aim[1],aim[2]);c.SetUpVector(up[0],up[1],up[2]);
                 c.SetWorldUpVector(worldUp[0],worldUp[1],worldUp[2]);
                 static const char *types[]={"sceneUp","objectUp","objectRotationUp","vector","none"};
@@ -1434,8 +1458,7 @@ public:
                 for(auto &l:links) if(l.dst==int(i) && l.src>=0 && !dag[l.src].IsEmpty() && (l.in=="wum" || l.in=="worldUpMatrix")) {
                     c.SetWorldUpObject(dag[l.src]);l.used=true;
                 }
-                offset*=scene.angularUnit=="rad" ? 180.0/3.14159265358979323846 : 1;
-                c.SetRotationOffset(offset[0],offset[1],offset[2]);handle=c;
+                handle=c;
             } else if(n.type=="parentConstraint") {
                 auto c=chain.AddParentConstraint("constraint");
                 c.SetAffectTranslation(t[0],t[1],t[2]); c.SetAffectRotation(r[0],r[1],r[2]); c.SetAffectScale(s[0],s[1],s[2]);
@@ -1443,7 +1466,21 @@ public:
                 c.SetTranslationOffsets(offsetsT); c.SetRotationOffsets(offsetsR); handle=c;
             } else if(n.type=="pointConstraint") {
                 auto c=chain.AddPositionConstraint("constraint"); c.SetAffectTranslation(t[0],t[1],t[2]);
-                c.SetTranslationOffset(offset[0],offset[1],offset[2]); handle=c;
+                // Maya's offset is a translate value: the target's offset parent
+                // matrix turns it, then its parent, unless it does not inherit.
+                // The engine's is along the world's axes.
+                if(offset!=GfVec3d(0) && !constantOpm.count(target))for(const auto &l:links)if(l.dst==target && l.src>=0 && (l.in=="opm" || l.in=="offsetParentMatrix")) {
+                    Warn("point constraint offset does not follow a driven offsetParentMatrix: "+n.name);break;
+                }
+                offset=OffsetMatrix(target).TransformDir(offset);
+                if(parent[target]<0 || Scalar(scene.nodes[target],"it","inheritsTransform",1)==0) c.SetTranslationOffset(offset[0],offset[1],offset[2]);
+                else if(offset!=GfVec3d(0)) {
+                    // Move the sources by it, as the parent turns and scales it.
+                    const auto above=FrameOf(dag[parent[target]]);
+                    const auto moved=native.Difference(native.Position(native.Product({Times(Translation(offset)),above})),native.Position(native.Product({above})));
+                    for(auto &path:paths) path=native.Provider(native.Product({Times(native.Position(native.Product({FrameOf(path)}))),Times(moved)}));
+                }
+                handle=c;
             } else if(n.type=="orientConstraint") {
                 offset*=scene.angularUnit=="rad" ? 180.0/3.14159265358979323846 : 1;
                 // Maya's orient offset is a rotation composition, not an
@@ -1462,6 +1499,21 @@ public:
             translated.insert(static_cast<int>(i)); for(size_t j:consumed) links[j].used=true;
             if(sources.size()>1 && n.type!="pointConstraint") Warn("multi-source Maya rotation/scale interpolation approximated by RigExec blending: " + n.name);
         }
+    }
+    /// skinCluster.blendWeights, one per point: 0 is classic linear, 1 is
+    /// dual quaternion, and a point the scene does not store stays linear.
+    VtFloatArray SkinBlendWeights(const Node &node,size_t count) {
+        VtFloatArray blend(count,0.0f);
+        for(const auto &a:node.attributes) if(!a.values.empty() && (Starts(a.name,"bw[") || Starts(a.name,"blendWeights["))) {
+            auto range=Range(a.name,Starts(a.name,"bw[") ? "bw" : "blendWeights");
+            if(a.values.size()!=range.second-range.first+1) throw std::runtime_error("skin blend weight range mismatch: "+node.name);
+            for(size_t v=range.first;v<=range.second;++v) {
+                // Maya keeps the weights of points a later edit removed.
+                if(v>=count) break;
+                blend[v]=std::clamp(static_cast<float>(Number(a.values[v-range.first])),0.0f,1.0f);
+            }
+        }
+        return blend;
     }
     void Skin(int index,std::set<int> &skinned) {
         const auto &node=scene.nodes[index];
@@ -1500,16 +1552,9 @@ public:
             provider.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));
             provider.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
             bindProviders.push_back({src,bindSource,inverseBind,bindPath});
-            auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("skinInfluence_"+std::to_string(index)+"_"+std::to_string(logical))),TfToken("RigExecMayaSkinInfluence"));
-            native.CreateAttribute(TfToken("inputs:inverseBind"),SdfValueTypeNames->Matrix4d).Set(inverseBind);
-            native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(src));
-            native.CreateAttribute(TfToken("inputs:bindPivot"),SdfValueTypeNames->Double3).Set(Pivot(bindSource));
-            native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[src]});
-            SdfPathVector inputs{dag[src]};
-            if(bindSource>=0) {native.CreateRelationship(TfToken("rigExec:bindSource")).SetTargets({dag[bindSource]});inputs.push_back(dag[bindSource]);}
-            native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(inputs);
-            auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);
-            provider.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
+            const auto toSource=Times(Translation(-Pivot(src)));
+            native.Drive(provider.GetPrim(),bindSource<0?native.Product({Times(inverseBind),toSource,FrameOf(dag[src])}):
+                native.Product({InverseFrameOf(dag[bindSource]),Times(Translation(Pivot(bindSource))),toSource,FrameOf(dag[src])}));
             providers.push_back(bindPath);
         }
         std::vector<std::map<int,float>> weights(points.size());
@@ -1525,11 +1570,13 @@ public:
             if(vr.second>=points.size()) throw std::runtime_error("skin vertex index out of range");
             const auto suffix=a.name.substr(a.name.find(']')+1);
             if(suffix==".w" || suffix==".weights") {
-                // Compact rows: influenceCount (logicalIndex weight)*.
+                // Compact rows: influenceCount (logicalIndex weight)*. Maya may
+                // split one row between two setAttr, the second naming the same
+                // vertex again, so a row adds to what is already there.
                 size_t k=0;
                 auto take=[&]() -> const std::string & { if(k>=a.values.size()) throw std::runtime_error("truncated compact skin weights"); return a.values[k++]; };
                 for(size_t v=vr.first;v<=vr.second;++v) {
-                    size_t n=Count(take()); weights[v].clear();
+                    size_t n=Count(take());
                     for(size_t j=0;j<n;++j) {
                         int logical=Integer(take()); double w=weight(take());
                         if(!remap.count(logical)) { if(w!=0) throw std::runtime_error("weight references missing influence"); continue; }
@@ -1563,15 +1610,49 @@ public:
         std::vector<int> ids(points.size()*slots,0); std::vector<float> values(ids.size(),0);
         for(size_t v=0;v<weights.size();++v) { size_t j=0; for(const auto &w:weights[v]) { ids[v*slots+j]=w.first; values[v*slots+j]=w.second; ++j; } }
         int method=static_cast<int>(Scalar(node,"skm","skinningMethod",0));
-        if(method!=0 && method!=1) { Warn("blended linear/DQ skinning is unsupported: " + node.name); return; }
+        if(method<0 || method>2) { Warn("unknown skinningMethod: " + node.name); return; }
+        VtFloatArray blend;
+        if(method==2) {
+            blend=SkinBlendWeights(node,points.size());
+            const bool linear=std::all_of(blend.cbegin(),blend.cend(),[](float w){return w==0;});
+            const bool dual=std::all_of(blend.cbegin(),blend.cend(),[](float w){return w==1;});
+            if(linear || dual) method=linear ? 0 : 1;
+        }
+        if(method==2) {
+            // The layers below each take the envelope, which composes to
+            // Maya's single envelope only where it is off or full.
+            const double envelope=Scalar(node,"en","envelope",1);
+            const bool driven=std::any_of(links.begin(),links.end(),[&](const auto &l){return l.dst==index && (l.in=="en" || l.in=="envelope");});
+            if(driven || (envelope!=0 && envelope!=1)) { Warn("weight-blended skinning with a partial or connected envelope is unsupported: " + node.name); return; }
+        }
         auto chain=rig.NewMoverChain("skin_"+std::to_string(index),geometry[target].AppendProperty(TfToken("points")));
         auto mover=chain.AddSkinMover("skin",providers,{}, {},TfToken("final"));
         skinMovers[index]=mover.GetPath();
         mover.SetReadPhase(TfToken("final"));
-        mover.SetJointInfluences(ids,values,slots); mover.SetSkinningMethod(TfToken(method==0 ? "classicLinear" : "dualQuaternion"));
+        mover.SetJointInfluences(ids,values,slots); mover.SetSkinningMethod(TfToken(method==1 ? "dualQuaternion" : "classicLinear"));
         mover.SetDefaultWeight(static_cast<float>(Scalar(node,"en","envelope",1)));
         std::vector<std::string> unsupported;
         TfTokenVector stack{TfToken("skin")};
+        if(method==2) {
+            // linear + blend * (dual quaternion - linear): the base points
+            // skinned again and masked by the blend, over the linear skin.
+            auto values2=values;
+            for(size_t v=0;v<blend.size();++v) if(blend[v]==0) std::fill_n(values2.begin()+v*slots,slots,0.0f);
+            auto layer=stage->DefinePrim(chain.GetScopePath().AppendChild(TfToken("skinBlend")),TfToken("RigExecLayeredSkinMover"));
+            layer.ApplyAPI(TfToken("RigExecMoverAPI"));
+            layer.CreateRelationship(TfToken("rigExec:moves")).SetTargets({geometry[target].AppendProperty(TfToken("points"))});
+            auto palette=layer.CreateRelationship(TfToken("rigExec:influences"));
+            palette.SetTargets(providers); palette.SetMetadata(TfToken("rigExecReadPhase"),VtValue(std::string("final")));
+            layer.CreateAttribute(TfToken("rigExec:elementSize"),SdfValueTypeNames->Int,false,SdfVariabilityUniform).Set(slots);
+            layer.CreateAttribute(TfToken("rigExec:jointIndices"),SdfValueTypeNames->IntArray).Set(Vt(ids));
+            layer.CreateAttribute(TfToken("rigExec:jointWeights"),SdfValueTypeNames->FloatArray).Set(Vt(values2));
+            layer.CreateAttribute(TfToken("rigExec:skinningMethod"),SdfValueTypeNames->Token,false,SdfVariabilityUniform).Set(TfToken("dualQuaternion"));
+            layer.CreateAttribute(TfToken("inputs:useBaseInput"),SdfValueTypeNames->Bool,false,SdfVariabilityUniform).Set(true);
+            layer.CreateAttribute(TfToken("inputs:mask"),SdfValueTypeNames->FloatArray).Set(blend);
+            layer.CreateAttribute(TfToken("inputs:defaultWeight"),SdfValueTypeNames->Float).Set(static_cast<float>(Scalar(node,"en","envelope",1)));
+            skinBlendMovers[index]=layer.GetPath();
+            stack.insert(stack.begin(),layer.GetPath().GetNameToken());
+        }
         for(const auto &name:filters) {
             int f=Find(name);const auto &filter=scene.nodes[f];
             if(filter.type!="deltaMush") {
@@ -1621,11 +1702,7 @@ public:
         for(const auto &p:bindProviders)if(p.source==source && p.bindSource==-1 && p.inverseBind==inverseBind)return p.path;
         const auto path=SdfPath("/Rig/BindFrames").AppendChild(TfToken("shape_"+std::to_string(shape)));
         auto provider=RigExecSchemaPrim::Define(stage,path,TfToken("RigExecJoint"));provider.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));provider.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
-        auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(path.GetNameToken()),TfToken("RigExecMayaSkinInfluence"));
-        native.CreateAttribute(TfToken("inputs:inverseBind"),SdfValueTypeNames->Matrix4d).Set(inverseBind);
-        native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(source));native.CreateAttribute(TfToken("inputs:bindPivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-        native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[source]});native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[source]});
-        auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);provider.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
+        native.Drive(provider.GetPrim(),native.Product({Times(inverseBind),Times(Translation(-Pivot(source))),FrameOf(dag[source])}));
         bindProviders.push_back({source,-1,inverseBind,path});return path;
     }
     // Maya routes evaluated geometry through intermediate shapes and multiple
@@ -1738,15 +1815,14 @@ public:
                     if(!ffdBases.count(index)) {
                         const auto path=SdfPath("/Rig/BindFrames").AppendChild(TfToken("ffdBase_"+std::to_string(index)));
                         auto provider=RigExecSchemaPrim::Define(stage,path,TfToken("RigExecJoint"));provider.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));provider.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
-                        auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(path.GetNameToken()),TfToken("RigExecMayaSkinInfluence"));
-                        native.CreateAttribute(TfToken("inputs:inverseBind"),SdfValueTypeNames->Matrix4d).Set(GfMatrix4d(1));native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(base));native.CreateAttribute(TfToken("inputs:bindPivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-                        native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[base]});native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[base]});
-                        auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);provider.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});ffdBases[index]=path;
+                        native.Drive(provider.GetPrim(),native.Product({Times(Translation(-Pivot(base))),FrameOf(dag[base])}));ffdBases[index]=path;
                     }
                     const auto prim=stage->DefinePrim(chain.GetScopePath().AppendChild(TfToken("ffd_"+std::to_string(index))),TfToken("RigExecMayaFfd"));
                     prim.ApplyAPI(TfToken("RigExecMoverAPI"));
                     prim.CreateRelationship(TfToken("rigExec:moves")).SetTargets({target.AppendProperty(TfToken("points"))});
-                    prim.CreateRelationship(TfToken("rigExec:cage")).SetTargets({geometry[cage]});prim.CreateRelationship(TfToken("rigExec:transform")).SetTargets({ffdBases.at(index)});
+                    for(const auto &[name,to]:{std::pair<const char *,SdfPath>{"rigExec:cage",geometry[cage]},{"rigExec:transform",ffdBases.at(index)}}) {
+                        auto rel=prim.CreateRelationship(TfToken(name));rel.SetTargets({to});rel.SetMetadata(TfToken("rigExecReadPhase"),VtValue(std::string("final")));
+                    }
                     prim.CreateAttribute(TfToken("inputs:outside"),SdfValueTypeNames->Int).Set(outside);
                     prim.GetAttribute(TfToken("inputs:defaultWeight")).Set(float(Scalar(node,"en","envelope",1)));
                     scalarDestinations.push_back({index,"en",prim.GetPath().AppendProperty(TfToken("inputs:defaultWeight"))});
@@ -1796,20 +1872,14 @@ public:
                     }
                     const auto path=SdfPath("/Rig/BindFrames").AppendChild(TfToken(name+"_cluster_"+std::to_string(index)));
                     auto provider=RigExecSchemaPrim::Define(stage,path,TfToken("RigExecJoint"));provider.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));provider.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
-                    auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(path.GetNameToken()),TfToken(relative?"RigExecMayaMatrixSpace":"RigExecMayaSkinInfluence"));
-                    native.CreateAttribute(TfToken("inputs:inverseBind"),SdfValueTypeNames->Matrix4d).Set(Matrix(Attr(node,"pm","bindPreMatrix")));
-                    native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(source));native.CreateAttribute(TfToken("inputs:bindPivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-                    native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[source]});native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[source]});
+                    const auto toSource=Times(Translation(-Pivot(source)));
                     if(relative) {
-                        native.CreateAttribute(TfToken("inputs:mode"),SdfValueTypeNames->Int).Set(5);
-                        native.CreateAttribute(TfToken("inputs:sourceParentPivot"),SdfValueTypeNames->Double3).Set(Pivot(parent[source]));
-                        native.CreateAttribute(TfToken("inputs:sourceOffsetInverse"),SdfValueTypeNames->Matrix4d).Set(GfMatrix4d(1));
-                        native.CreateAttribute(TfToken("inputs:local"),SdfValueTypeNames->Matrix4d).Set(Matrix(Attr(node,"gm["+std::to_string(element)+"]","geomMatrix["+std::to_string(element)+"]")));
-                        native.CreateAttribute(TfToken("inputs:parentPivot"),SdfValueTypeNames->Double3).Set(Pivot(parent[i]));
-                        if(parent[source]>=0) {native.CreateRelationship(TfToken("rigExec:sourceParent")).SetTargets({dag[parent[source]]});native.GetRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[source],dag[parent[source]]});}
-                        if(parent[i]>=0) {native.CreateRelationship(TfToken("rigExec:parent")).SetTargets({dag[parent[i]]});SdfPathVector deps;native.GetRelationship(TfToken("rigExec:poseInputs")).GetTargets(&deps);deps.push_back(dag[parent[i]]);native.GetRelationship(TfToken("rigExec:poseInputs")).SetTargets(deps);}
-                    }
-                    auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);provider.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
+                        // The handle's own transform, conjugated into the bind space of the live geometry.
+                        const auto bind=Matrix(Attr(node,"gm["+std::to_string(element)+"]","geomMatrix["+std::to_string(element)+"]"));
+                        const auto around=parent[i]<0?SdfPath():dag[parent[i]],above=parent[source]<0?SdfPath():dag[parent[source]];const auto pivot=Pivot(parent[i]);
+                        native.Drive(provider.GetPrim(),native.Product({InverseFrameOf(around),Times(Translation(pivot)),Times(bind),toSource,FrameOf(dag[source]),
+                            InverseFrameOf(above),Times(Translation(Pivot(parent[source]))),Times(bind.GetInverse()),Times(Translation(-pivot)),FrameOf(around)}));
+                    } else native.Drive(provider.GetPrim(),native.Product({Times(Matrix(Attr(node,"pm","bindPreMatrix"))),toSource,FrameOf(dag[source])}));
                     auto identity=RigExecSchemaPrim::Define(stage,path.GetParentPath().AppendChild(TfToken(path.GetName()+"_identity")),TfToken("RigExecJoint"));identity.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));identity.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
                     auto mover=chain.AddSkinMover("cluster_"+std::to_string(index),{identity.GetPath(),path},{}, {},TfToken("final"));
                     std::vector<int> ids;std::vector<float> values;
@@ -1820,6 +1890,13 @@ public:
                     for(auto &l:links)if(l.dst==index && (l.in=="ma" || l.in=="matrix" || l.in=="x"))l.used=true;
                 }
                 if(!skin && !filterMovers.count(index))continue;
+                const bool blended=skin && skinBlendMovers.count(index);
+                if(blended && !order.empty()) {
+                    // The dual-quaternion layer skins the base points, which
+                    // are the skin's input only when nothing runs before it.
+                    Warn("weight-blended skinning after another deformer is unsupported: "+node.name);
+                    continue;
+                }
                 const SdfPath from=skin ? skinMovers.at(index) : filterMovers.at(index);
                 const SdfPath to=chain.GetScopePath().AppendChild(TfToken("op_"+std::to_string(index)));
                 if(!SdfCopySpec(layer,from,layer,to)) throw std::runtime_error("cannot copy geometry history operation");
@@ -1827,6 +1904,12 @@ public:
                 prim.GetRelationship(TfToken("rigExec:moves")).SetTargets({target.AppendProperty(TfToken("points"))});
                 scalarDestinations.push_back({index,"en",to.AppendProperty(TfToken("inputs:defaultWeight"))});
                 order.push_back(to.GetNameToken());
+                if(blended) {
+                    const SdfPath layerPath=chain.GetScopePath().AppendChild(TfToken("op_"+std::to_string(index)+"_blend"));
+                    if(!SdfCopySpec(layer,skinBlendMovers.at(index),layer,layerPath)) throw std::runtime_error("cannot copy geometry history operation");
+                    stage->GetPrimAtPath(layerPath).GetRelationship(TfToken("rigExec:moves")).SetTargets({target.AppendProperty(TfToken("points"))});
+                    order.push_back(layerPath.GetNameToken());
+                }
                 mapped[i].insert(index);
                 if(skin) {
                     const auto &layout=skinLayouts.at(index);
@@ -1852,13 +1935,8 @@ public:
             applyHistory(proxy.source,proxy.path,"blendTargetHistory_"+std::to_string(j));
             auto frame=RigExecSchemaPrim::Define(stage,SdfPath("/Rig/BindFrames").AppendChild(TfToken("blendTarget_"+std::to_string(j))),TfToken("RigExecJoint"));
             frame.SetAttribute(TfToken("rest:space"),VtValue(GfMatrix4d(1)));frame.SetAttribute(TfToken("guide:radius"),VtValue(0.0));
-            auto native=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(frame.GetPath().GetNameToken()),TfToken("RigExecMayaMatrixSpace"));
-            native.CreateAttribute(TfToken("inputs:mode"),SdfValueTypeNames->Int).Set(6);
-            native.CreateAttribute(TfToken("inputs:local"),SdfValueTypeNames->Matrix4d).Set(proxy.geometryMatrix);
             const auto source=parent[proxy.source];
-            native.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(source));
-            native.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[source]});native.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets({dag[source]});
-            auto matrix=native.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);frame.GetPrim().GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
+            native.Drive(frame.GetPrim(),native.Product({InverseFrameOf(dag[source]),Times(Translation(Pivot(source))),Times(proxy.geometryMatrix)}));
             auto chain=rig.NewMoverChain("blendTargetOrigin_"+std::to_string(j),proxy.path.AppendProperty(TfToken("points")));
             auto mover=chain.AddMatrixMover("origin",frame.GetPath(),{}, {},TfToken("final"));
             // Chains are ordered after all targets have been constructed.
@@ -1873,67 +1951,49 @@ public:
             attr.Set(remaining);
         }
     }
+    // Nodes whose world matrix is composed from Maya's own channel stack,
+    // each with the DAG node its offsetParentMatrix follows, if any. The stack
+    // is written once the drivers of every channel are known.
+    struct Composition { int source=-1; bool inverse=false; };
+    std::map<int,Composition> compositions;
+    void Compose(int destination,const Composition &space,const Channel &channel) {
+        const int source=space.source;const auto &n=scene.nodes[destination];
+        const double angle=scene.angularUnit=="rad"?180.0/3.14159265358979323846:1;
+        // Maya edits absolute Euler channels inside its pivot/scale stack.
+        // Prepending a rotation to the saved matrix reverses mirrored axes.
+        const auto rp=Pivot(destination),sp=Vector(n,"sp","scalePivot"),shear=Vector(n,"sh","shear");
+        GfMatrix4d sh(1);sh[1][0]=shear[0];sh[2][0]=shear[1];sh[2][1]=shear[2];
+        auto three=[&](const std::string &name) {return std::array<NativeNumber,3>{channel(destination,name+"x"),channel(destination,name+"y"),channel(destination,name+"z")};};
+        std::vector<NativeFactor> stack{Times(Translation(rp-sp)),Times(n.type=="joint"?native.NonzeroScale(three("s")):native.ScaleMatrix(three("s"))),
+            Times(sh*Translation(sp)*Translation(Vector(n,"spt","scalePivotTranslate"))*Translation(-rp)*Rotation(Vector(n,"ra","rotateAxis")*angle,0))};
+        TfToken order("XYZ");stage->GetPrimAtPath(dag[destination]).GetAttribute(TfToken("avars:rotationOrder")).Get(&order);
+        for(char c:order.GetString()) {
+            const int axis=c-'X';if(axis<0 || axis>2)throw std::runtime_error("invalid matrix-space rotation order");
+            NativeFactor rotation{NativeFactor::Kind(NativeFactor::RotateX+axis)};rotation.channels[0]=channel(destination,std::string("r")+"xyz"[axis]);stack.push_back(rotation);
+        }
+        stack.push_back(Times(Rotation(Vector(n,"jo","jointOrient")*angle,0)));
+        if(n.type=="joint" && Scalar(n,"ssc","segmentScaleCompensate",1)!=0)stack.push_back(Times(native.Inverse(native.NonzeroScale(three("is")))));
+        stack.push_back(Times(Translation(rp)*Translation(Vector(n,"rpt","rotatePivotTranslate"))));
+        NativeFactor translation{NativeFactor::Translate};translation.channels=three("t");stack.push_back(translation);
+        if(source<0)stack.push_back(Times(OffsetMatrix(destination)));
+        else {
+            const auto at=FrameOf(dag[source]),above=FrameOf(parent[source]<0?SdfPath():dag[parent[source]]);
+            const auto toSource=Translation(-Pivot(source)),fromAbove=Translation(Pivot(parent[source]))*OffsetMatrix(source).GetInverse();
+            if(space.inverse)for(const auto &f:{Times(fromAbove.GetInverse()),above,InverseFrameOf(at.frame),Times(toSource.GetInverse())})stack.push_back(f);
+            else for(const auto &f:{Times(toSource),at,InverseFrameOf(above.frame),Times(fromAbove)})stack.push_back(f);
+        }
+        if(parent[destination]>=0 && Scalar(n,"it","inheritsTransform",1)!=0) {stack.push_back(Times(Translation(-Pivot(parent[destination]))));stack.push_back(FrameOf(dag[parent[destination]]));}
+        native.Drive(stage->GetPrimAtPath(dag[destination]),native.Product(stack));
+    }
+    void AddComposition(int destination,int source,bool inverse) {
+        const auto scale=Vector(scene.nodes[destination],"s","scale",GfVec3d(1));
+        for(int axis=0;axis<3;++axis)if(scale[axis]==0) {
+            absoluteScales.insert({destination,"xyz"[axis]});
+            stage->GetPrimAtPath(dag[destination]).GetAttribute(TfToken(std::string("avars:s")+"xyz"[axis])).Set(0.0);
+        }
+        compositions[destination]={source,inverse};
+    }
     void MatrixSpaces() {
-        auto create=[&](int destination,int source,bool inverse) {
-            auto node=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("matrixSpace_"+std::to_string(destination))),TfToken("RigExecMayaMatrixSpace"));
-            auto target=stage->GetPrimAtPath(dag[destination]);GfMatrix4d local=Translation(Pivot(destination))*MayaLocal(destination);
-            if(source>=0)local*=OffsetMatrix(destination).GetInverse();
-            node.CreateAttribute(TfToken("inputs:local"),SdfValueTypeNames->Matrix4d).Set(local);
-            // Maya edits absolute Euler channels inside its pivot/scale stack.
-            // Prepending a rotation to the saved matrix reverses mirrored axes.
-            const auto &n=scene.nodes[destination];const double angle=scene.angularUnit=="rad"?180.0/3.14159265358979323846:1;
-            auto t=constraintRestTranslations.count(destination)?constraintRestTranslations.at(destination):Vector(n,"t","translate");
-            auto r=(constraintRestRotations.count(destination)?constraintRestRotations.at(destination):Vector(n,"r","rotate"))*angle;
-            const auto rp=Pivot(destination),sp=Vector(n,"sp","scalePivot"),shear=Vector(n,"sh","shear");
-            GfMatrix4d sh(1);sh[1][0]=shear[0];sh[2][0]=shear[1];sh[2][1]=shear[2];
-            node.CreateAttribute(TfToken("inputs:channelComposition"),SdfValueTypeNames->Bool).Set(true);
-            node.CreateAttribute(TfToken("inputs:baseTranslate"),SdfValueTypeNames->Double3).Set(t);
-            node.CreateAttribute(TfToken("inputs:baseRotate"),SdfValueTypeNames->Double3).Set(r);
-            auto baseScale=Vector(n,"s","scale",GfVec3d(1));
-            for(int axis=0;axis<3;++axis)if(baseScale[axis]==0) {
-                baseScale[axis]=1;absoluteScales.insert({destination,"xyz"[axis]});
-                target.GetAttribute(TfToken(std::string("avars:s")+"xyz"[axis])).Set(0.0);
-            }
-            node.CreateAttribute(TfToken("inputs:baseScale"),SdfValueTypeNames->Double3).Set(baseScale);
-            node.CreateAttribute(TfToken("inputs:scalePrefix"),SdfValueTypeNames->Matrix4d).Set(Translation(rp-sp));
-            node.CreateAttribute(TfToken("inputs:scaleSuffix"),SdfValueTypeNames->Matrix4d).Set(sh*Translation(sp)*Translation(Vector(n,"spt","scalePivotTranslate"))*Translation(-rp)*Rotation(Vector(n,"ra","rotateAxis")*angle,0));
-            node.CreateAttribute(TfToken("inputs:rotateSuffix"),SdfValueTypeNames->Matrix4d).Set(Rotation(Vector(n,"jo","jointOrient")*angle,0)*Translation(rp)*Translation(Vector(n,"rpt","rotatePivotTranslate")));
-            node.CreateAttribute(TfToken("inputs:jointChannels"),SdfValueTypeNames->Bool).Set(n.type=="joint");
-            if(n.type=="joint" && Scalar(n,"ssc","segmentScaleCompensate",1)!=0) {
-                node.CreateAttribute(TfToken("inputs:segmentScaleCompensate"),SdfValueTypeNames->Bool).Set(true);
-                node.GetAttribute(TfToken("inputs:rotateSuffix")).Set(Rotation(Vector(n,"jo","jointOrient")*angle,0));
-                node.CreateAttribute(TfToken("inputs:postRotate"),SdfValueTypeNames->Matrix4d).Set(Translation(rp)*Translation(Vector(n,"rpt","rotatePivotTranslate")));
-                const auto inverse=InverseScale(destination);
-                for(int axis=0;axis<3;++axis) {
-                    auto a=node.CreateAttribute(TfToken(std::string("inputs:inverseScale")+"XYZ"[axis]),SdfValueTypeNames->Double);a.Set(inverse[axis]);
-                    scalarReads.push_back({destination,std::string("is")+"xyz"[axis],a.GetPath()});
-                }
-            }
-            node.CreateAttribute(TfToken("inputs:offset"),SdfValueTypeNames->Matrix4d).Set(source<0?OffsetMatrix(destination):GfMatrix4d(1));
-            node.CreateAttribute(TfToken("inputs:mode"),SdfValueTypeNames->Int).Set(inverse ? 1 : 0);
-            node.CreateAttribute(TfToken("inputs:parentPivot"),SdfValueTypeNames->Double3).Set(Scalar(scene.nodes[destination],"it","inheritsTransform",1)!=0 ? Pivot(parent[destination]) : GfVec3d(0));
-            node.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(source));
-            node.CreateAttribute(TfToken("inputs:sourceParentPivot"),SdfValueTypeNames->Double3).Set(source<0 ? GfVec3d(0) : Pivot(parent[source]));
-            node.CreateAttribute(TfToken("inputs:sourceOffsetInverse"),SdfValueTypeNames->Matrix4d).Set(source<0 ? GfMatrix4d(1) : OffsetMatrix(source).GetInverse());
-            TfToken order("XYZ");target.GetAttribute(TfToken("avars:rotationOrder")).Get(&order);
-            node.CreateAttribute(TfToken("inputs:rotationOrder"),SdfValueTypeNames->Token).Set(order);
-            for(const char *channel:{"tx","ty","tz","rx","ry","rz","sx","sy","sz"}) {
-                auto a=node.CreateAttribute(TfToken(std::string("inputs:")+channel),SdfValueTypeNames->Double);
-                a.Set(channel[0]=='s' ? 1.0 : 0.0);
-                a.SetConnections({dag[destination].AppendProperty(TfToken(std::string("avars:")+channel))});
-            }
-            SdfPathVector providers;
-            if(source>=0) {
-                node.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[source]});providers.push_back(dag[source]);
-                if(parent[source]>=0) {node.CreateRelationship(TfToken("rigExec:sourceParent")).SetTargets({dag[parent[source]]});providers.push_back(dag[parent[source]]);}
-            }
-            if(parent[destination]>=0 && Scalar(scene.nodes[destination],"it","inheritsTransform",1)!=0) {
-                node.CreateRelationship(TfToken("rigExec:parent")).SetTargets({dag[parent[destination]]});providers.push_back(dag[parent[destination]]);
-            }
-            node.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(providers);
-            auto matrix=node.CreateAttribute(TfToken("outputs:matrix"),SdfValueTypeNames->Matrix4d);
-            target.GetAttribute(TfToken("posed:space")).SetConnections({matrix.GetPath()});
-        };
         for(size_t i=0;i<dag.size();++i) if(!dag[i].IsEmpty()) {
             GfMatrix4d local(1);stage->GetPrimAtPath(dag[i]).GetAttribute(TfToken("rest:space")).Get(&local);
             bool affine=Scalar(scene.nodes[i],"it","inheritsTransform",1)==0 || local.GetDeterminant()<0;
@@ -1947,12 +2007,12 @@ public:
                 if(std::abs(dot-(r==c ? 1 : 0))>1e-8)affine=true;
             }
             SdfPathVector connections;stage->GetPrimAtPath(dag[i]).GetAttribute(TfToken("posed:space")).GetConnections(&connections);
-            if(affine && connections.empty())create(int(i),-1,false);
+            if(affine && connections.empty())AddComposition(int(i),-1,false);
         }
         for(auto &l:links) if(l.src>=0 && l.dst>=0 && !dag[l.src].IsEmpty() && !dag[l.dst].IsEmpty() &&
             (l.out=="im" || l.out=="inverseMatrix" || l.out=="m" || l.out=="matrix") &&
             (l.in=="opm" || l.in=="offsetParentMatrix")) {
-            create(l.dst,l.src,l.out=="im" || l.out=="inverseMatrix");
+            AddComposition(l.dst,l.src,l.out=="im" || l.out=="inverseMatrix");
             l.used=true;
         }
     }
@@ -2014,9 +2074,10 @@ public:
         std::reverse(order.begin(),order.end()); scope.SetChildrenReorder(order);
     }
     void ChannelConnections() {
-        struct Value { SdfPath path; double value=0; SdfPathVector providers; bool valid=true; };
+        using Value=NativeNumber;
         std::map<std::pair<int,std::string>,Value> cache;
         std::set<std::pair<int,std::string>> active;
+        std::map<int,NativeMatrix> curvePoints;
         int serial=0;
         const std::map<std::string,std::string> names={
             {"translate","t"},{"rotate","r"},{"scale","s"},
@@ -2025,42 +2086,7 @@ public:
             {"scaleX","sx"},{"scaleY","sy"},{"scaleZ","sz"}};
         auto canonical=[&](std::string a) {auto i=names.find(a);return i==names.end()?a:i->second;};
         auto channel=[](const std::string &a) {return a.size()==2 && std::string("trs").find(a[0])!=std::string::npos && std::string("xyz").find(a[1])!=std::string::npos;};
-        auto math=[&](int mode,Value a,Value b,Value c) {
-            Value result;if(!a.valid || !b.valid || !c.valid) {result.valid=false;return result;}
-            if(a.path.IsEmpty() && b.path.IsEmpty() && c.path.IsEmpty()) {
-                switch(mode) {
-                case 0:result.value=a.value*b.value+c.value;break;
-                case 1:result.value=a.value*c.value+b.value*(1-c.value);break;
-                case 2:result.value=b.value==0?0:a.value/b.value;break;
-                case 3:result.value=std::pow(a.value,b.value);break;
-                case 4:result.value=float(float(a.value)+float(b.value));break;
-                case 5:result.value=float(float(a.value)-float(b.value));break;
-                case 6:result.value=float(float(a.value)*float(b.value));break;
-                case 7:result.value=b.value==0?0:float(float(a.value)/float(b.value));break;
-                case 8:result.value=std::clamp(a.value,0.0,1.0);break;
-                case 9:result.value=a.value*a.value*(3-2*a.value);break;
-                case 10:result.value=a.value>=b.value ? 1 : 0;break;
-                case 11:result.value=float(a.value)==float(b.value)?1:0;break;
-                case 12:result.value=float(a.value)!=float(b.value)?1:0;break;
-                case 13:result.value=float(a.value)>float(b.value)?1:0;break;
-                case 14:result.value=float(a.value)>=float(b.value)?1:0;break;
-                case 15:result.value=float(a.value)<float(b.value)?1:0;break;
-                case 16:result.value=float(a.value)<=float(b.value)?1:0;break;
-                case 17:result.value=float(a.value);break;
-                default:result.valid=false;
-                }
-                result.valid=result.valid && std::isfinite(result.value);return result;
-            }
-            auto prim=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("scalar_"+std::to_string(serial++))),TfToken("RigExecMayaScalar"));
-            prim.CreateAttribute(TfToken("inputs:mode"),SdfValueTypeNames->Int).Set(mode);
-            for(auto input:std::vector<std::pair<const char *,Value>>{{"inputs:a",a},{"inputs:b",b},{"inputs:c",c}}) {
-                auto attr=prim.CreateAttribute(TfToken(input.first),SdfValueTypeNames->Double);attr.Set(input.second.value);
-                if(!input.second.path.IsEmpty())attr.SetConnections({input.second.path});
-                result.providers.insert(result.providers.end(),input.second.providers.begin(),input.second.providers.end());
-            }
-            prim.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(result.providers);
-            result.path=prim.CreateAttribute(TfToken("outputs:value"),SdfValueTypeNames->Double).GetPath();return result;
-        };
+        auto math=[&](int mode,Value a,Value b,Value c) {return native.Math(NativeOp(mode),a,b,c);};
         std::function<Value(int,std::string)> output;
         std::function<Value(int,std::string,std::string,int,double)> input;
         input=[&](int node,std::string shortName,std::string longName,int component,double fallback) {
@@ -2086,6 +2112,31 @@ public:
             }
             return result;
         };
+        auto rest=[&](int node,const std::string &attr) {
+            const auto &n=scene.nodes[node];const int axis=int(std::string("xyz").find(attr[1]));
+            if(attr[0]=='t')return (constraintRestTranslations.count(node)?constraintRestTranslations.at(node):Vector(n,"t","translate"))[axis];
+            if(attr[0]=='s')return Vector(n,"s","scale",GfVec3d(1))[axis];
+            return (constraintRestRotations.count(node)?constraintRestRotations.at(node):Vector(n,"r","rotate"))[axis]*(scene.angularUnit=="rad"?180.0/3.14159265358979323846:1);
+        };
+        // The connection that writes a DAG channel. Constraints are already
+        // represented by movers, not channel wires.
+        auto driver=[&](int node,const std::string &attr,size_t *at) {
+            for(size_t j=0;j<links.size();++j) {
+                const auto &l=links[j];if(l.dst!=node || l.src<0 || scene.nodes[l.src].type.find("Constraint")!=std::string::npos)continue;
+                const auto to=canonical(l.in);const bool whole=to.size()==1 && to[0]==attr[0];if(!whole && to!=attr)continue;
+                auto from=l.out;if(whole)from+=scene.nodes[l.src].type=="blendColors"?"rgb"[std::string("xyz").find(attr[1])]:attr[1];
+                auto value=output(l.src,from);if(value.valid) {*at=j;return value;}
+            }
+            Value none;none.valid=false;return none;
+        };
+        // A DAG channel: what drives it, or the animation channel over its saved value.
+        auto channelValue=[&](int node,const std::string &attr) {
+            size_t at=0;auto value=driver(node,attr,&at);
+            if(value.valid && !(value.framed && attr[0]=='r'))return value;
+            Value avar{dag[node].AppendProperty(TfToken("avars:"+attr))};const double base=rest(node,attr);
+            if(attr[0]!='s')avar.value=base;else if(!absoluteScales.count({node,attr[1]}))avar.factor=base;
+            return avar;
+        };
         output=[&](int node,std::string attr)->Value {
             attr=canonical(attr);auto key=std::make_pair(node,attr);
             if(cache.count(key))return cache.at(key);
@@ -2098,30 +2149,12 @@ public:
                 bool constrained=false;
                 for(const auto &l:links)if(l.dst==node && l.src>=0 && canonical(l.in).front()==attr[0] && scene.nodes[l.src].type.find("Constraint")!=std::string::npos)constrained=true;
                 if(constrained && attr[0]=='t' && Pivot(node)==GfVec3d(0) && Matrix(Attr(n,"opm","offsetParentMatrix"))==GfMatrix4d(1)) {
-                    auto reader=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("translation_"+std::to_string(serial++))),TfToken("RigExecMayaTranslation"));
-                    reader.CreateAttribute(TfToken("inputs:axis"),SdfValueTypeNames->Int).Set(axis);
-                    reader.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(node));
-                    reader.CreateAttribute(TfToken("inputs:parentPivot"),SdfValueTypeNames->Double3).Set(Pivot(parent[node]));
-                    reader.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[node]});result.providers={dag[node]};
-                    if(parent[node]>=0) {reader.CreateRelationship(TfToken("rigExec:parent")).SetTargets({dag[parent[node]]});result.providers.push_back(dag[parent[node]]);}
-                    reader.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(result.providers);
-                    result.path=reader.CreateAttribute(TfToken("outputs:value"),SdfValueTypeNames->Double).GetPath();result.valid=true;
-                } else if(!constrained) {
-                    double base=Vector(n,std::string(1,attr[0]),attr[0]=='t'?"translate":attr[0]=='r'?"rotate":"scale",GfVec3d(attr[0]=='s'?1:0))[axis];
-                    if(attr[0]=='r' && scene.angularUnit=="rad")base*=180.0/3.14159265358979323846;
-                    Value avar{dag[node].AppendProperty(TfToken("avars:"+attr)),0,{},true};
-                    if(attr[0]=='s')result=base==1 || absoluteScales.count({node,attr[1]}) ? avar : math(0,avar,Value{{},base,{},true},Value{});
-                    else result=base==0 ? avar : math(0,avar,Value{{},1,{},true},Value{{},base,{},true});
-                }
+                    const int above=parent[node];
+                    result=native.Component(native.Product({Times(Translation(-Pivot(node))),FrameOf(dag[node]),InverseFrameOf(above<0?SdfPath():dag[above]),Times(Translation(Pivot(above)))}),axis);
+                } else if(!constrained)result=channelValue(node,attr);
             } else if(constraintOutputs.count(node) && (attr=="ctx" || attr=="cty" || attr=="ctz")) {
-                const auto entry=constraintOutputs.at(node);auto reader=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("constraintTranslation_"+std::to_string(serial++))),TfToken("RigExecMayaTranslation"));
-                reader.CreateAttribute(TfToken("inputs:axis"),SdfValueTypeNames->Int).Set(int(std::string("xyz").find(attr.back())));
-                reader.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-                reader.CreateAttribute(TfToken("inputs:parentPivot"),SdfValueTypeNames->Double3).Set(Pivot(entry.second));
-                reader.CreateRelationship(TfToken("rigExec:source")).SetTargets({entry.first});result.providers={entry.first};
-                if(entry.second>=0) {reader.CreateRelationship(TfToken("rigExec:parent")).SetTargets({dag[entry.second]});result.providers.push_back(dag[entry.second]);}
-                reader.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(result.providers);
-                result.path=reader.CreateAttribute(TfToken("outputs:value"),SdfValueTypeNames->Double).GetPath();result.valid=true;
+                const auto entry=constraintOutputs.at(node);
+                result=native.Component(native.Product({FrameOf(entry.first),InverseFrameOf(entry.second<0?SdfPath():dag[entry.second]),Times(Translation(Pivot(entry.second)))}),int(std::string("xyz").find(attr.back())));
             } else if((n.type=="pointOnCurveInfo" && (attr=="px" || attr=="py" || attr=="pz" || Starts(attr,"position"))) ||
                       (n.type=="motionPath" && (attr=="acx" || attr=="acy" || attr=="acz" || Starts(attr,"allCoordinates")) && Scalar(n,"fm","fractionMode",0)==0)) {
                 int curve=-1;for(const auto &l:links)if(l.dst==node && l.src>=0 && (l.in=="ic" || l.in=="inputCurve" || l.in=="gp" || l.in=="geometryPath"))curve=l.src;
@@ -2136,26 +2169,23 @@ public:
                         visited.clear();int skin=InputSkin(curve,0,visited);SkinLayout layout;if(skin>=0 && skinLayouts.count(skin))layout=skinLayouts.at(skin);
                         bool staticParameter=true;for(const auto &l:links)if(l.dst==node && (l.in=="u" || l.in=="uValue" || l.in=="pr" || l.in=="parameter"))staticParameter=false;
                         if(layout.method==0 && (n.type!="motionPath" || form==0) && staticParameter && (layout.indices.empty() || layout.indices.size()==np*size_t(layout.slots))) {
-                            auto reader=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("curvePoint_"+std::to_string(serial++))),TfToken("RigExecMayaCurvePoint"));
-                            reader.CreateAttribute(TfToken("inputs:points"),SdfValueTypeNames->Double3Array).Set(Vt(points));reader.CreateAttribute(TfToken("inputs:uKnots"),SdfValueTypeNames->DoubleArray).Set(Vt(knots));
-                            reader.CreateAttribute(TfToken("inputs:rationalWeights"),SdfValueTypeNames->DoubleArray).Set(Vt(rationalWeights));reader.CreateAttribute(TfToken("inputs:uDegree"),SdfValueTypeNames->Int).Set(degree);
-                            double parameter=n.type=="motionPath"?Scalar(n,"u","uValue",0):Scalar(n,"pr","parameter",0);if(n.type=="pointOnCurveInfo" && Scalar(n,"top","turnOnPercentage",0)!=0)parameter=knots[degree]+parameter*(knots[np]-knots[degree]);
-                            reader.CreateAttribute(TfToken("inputs:u"),SdfValueTypeNames->Double).Set(parameter);reader.CreateAttribute(TfToken("inputs:axis"),SdfValueTypeNames->Int).Set(int(std::string("xyz").find(char(std::tolower(attr.back())))));
-                            reader.CreateAttribute(TfToken("inputs:elementSize"),SdfValueTypeNames->Int).Set(layout.slots);reader.CreateAttribute(TfToken("inputs:jointIndices"),SdfValueTypeNames->IntArray).Set(Vt(layout.indices));reader.CreateAttribute(TfToken("inputs:jointWeights"),SdfValueTypeNames->FloatArray).Set(Vt(layout.weights));
-                            reader.CreateRelationship(TfToken("rigExec:influences")).SetTargets(layout.providers);reader.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(layout.providers);
-                            result={reader.CreateAttribute(TfToken("outputs:value"),SdfValueTypeNames->Double).GetPath(),0,layout.providers,true};translated.insert(node);
+                            double u=n.type=="motionPath"?Scalar(n,"u","uValue",0):Scalar(n,"pr","parameter",0);if(n.type=="pointOnCurveInfo" && Scalar(n,"top","turnOnPercentage",0)!=0)u=knots[degree]+u*(knots[np]-knots[degree]);
+                            if(!curvePoints.count(node)) {
+                                if(degree<1 || knots.size()!=np+degree+1)throw std::runtime_error("invalid Maya curve point layout: "+n.name);
+                                u=std::clamp(u,knots[degree],knots[np]);if(u==knots[np])u=std::nextafter(u,knots[degree]);
+                                std::array<std::vector<double>,3> rows;rows[0].assign(np,0);rows[1].assign(np,0);double total=0;
+                                for(size_t p=0;p<np;++p) {rows[2].push_back(Basis(int(p),degree,u,knots)*rationalWeights[p]);total+=rows[2].back();}
+                                if(std::abs(total)<1e-12)throw std::runtime_error("degenerate curve point: "+n.name);
+                                for(auto &k:rows[2])k/=total;
+                                curvePoints[node]=native.Position(native.SkinnedRows(points,layout.providers,layout.indices,layout.weights,layout.slots,rows));
+                            }
+                            result=native.Component(curvePoints.at(node),int(std::string("xyz").find(char(std::tolower(attr.back())))));translated.insert(node);
                         }
                     }
                 }
             } else if(n.type=="locator" && (Starts(attr,"wp") || Starts(attr,"worldPosition")) && parent[node]>=0) {
                 int axis=std::string("xyz").find(char(std::tolower(attr.back())));if(axis<0 || axis>2)axis=0;
-                auto reader=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("worldPosition_"+std::to_string(serial++))),TfToken("RigExecMayaTranslation"));
-                reader.CreateAttribute(TfToken("inputs:axis"),SdfValueTypeNames->Int).Set(axis);
-                reader.CreateAttribute(TfToken("inputs:sourcePivot"),SdfValueTypeNames->Double3).Set(Pivot(parent[node]));
-                reader.CreateAttribute(TfToken("inputs:parentPivot"),SdfValueTypeNames->Double3).Set(GfVec3d(0));
-                reader.CreateRelationship(TfToken("rigExec:source")).SetTargets({dag[parent[node]]});result.providers={dag[parent[node]]};
-                reader.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(result.providers);
-                result.path=reader.CreateAttribute(TfToken("outputs:value"),SdfValueTypeNames->Double).GetPath();result.valid=true;translated.insert(node);
+                result=native.Component(native.Product({Times(Translation(-Pivot(parent[node]))),FrameOf(dag[parent[node]])}),axis);translated.insert(node);
             } else if(n.type=="distanceBetween" && (attr=="d" || attr=="distance")) {
                 int sources[2]={-1,-1};bool supported=true;std::vector<size_t> consumed;
                 for(size_t j=0;j<links.size();++j) {
@@ -2167,19 +2197,13 @@ public:
                 }
                 for(const auto &l:links)if(l.dst==node && (Starts(l.in,"p1") || Starts(l.in,"p2") || Starts(l.in,"point1") || Starts(l.in,"point2")))supported=false;
                 if(supported) {
-                    auto reader=stage->DefinePrim(SdfPath("/Rig/Mechanisms").AppendChild(TfToken("distance_"+std::to_string(serial++))),TfToken("RigExecMayaTranslation"));
-                    reader.CreateAttribute(TfToken("inputs:axis"),SdfValueTypeNames->Int).Set(-1);
+                    NativeMatrix ends[2];
                     for(int slot=0;slot<2;++slot) {
-                        auto point=Vector(n,slot==0?"p1":"p2",slot==0?"point1":"point2");
-                        GfVec3d pivot;
-                        if(sources[slot]>=0) {
-                            pivot=Pivot(sources[slot])-point;result.providers.push_back(dag[sources[slot]]);
-                            reader.CreateRelationship(TfToken(slot==0?"rigExec:source":"rigExec:parent")).SetTargets({dag[sources[slot]]});
-                        } else pivot=-Matrix(Attr(n,slot==0?"im1":"im2",slot==0?"inMatrix1":"inMatrix2")).Transform(point);
-                        reader.CreateAttribute(TfToken(slot==0?"inputs:sourcePivot":"inputs:parentPivot"),SdfValueTypeNames->Double3).Set(pivot);
+                        const auto point=Vector(n,slot==0?"p1":"p2",slot==0?"point1":"point2");
+                        if(sources[slot]>=0)ends[slot]=native.Product({Times(Translation(point-Pivot(sources[slot]))),FrameOf(dag[sources[slot]])});
+                        else ends[slot]=native.Product({Times(Translation(Matrix(Attr(n,slot==0?"im1":"im2",slot==0?"inMatrix1":"inMatrix2")).Transform(point)))});
                     }
-                    reader.CreateRelationship(TfToken("rigExec:poseInputs")).SetTargets(result.providers);
-                    result.path=reader.CreateAttribute(TfToken("outputs:value"),SdfValueTypeNames->Double).GetPath();result.valid=true;
+                    result=native.Distance(ends[0],ends[1]);
                     for(auto j:consumed)links[j].used=true;translated.insert(node);
                 }
             } else if(n.type=="plusMinusAverage" && (Starts(attr,"o1") || Starts(attr,"o2") || Starts(attr,"o3") || Starts(attr,"output"))) {
@@ -2254,15 +2278,15 @@ public:
                         result=math(0,t,Value{{},ramp[j][1]-ramp[j-1][1],{},true},result);
                     }
                     auto omin=input(node,"omn","outputMin",-1,0),omax=input(node,"omx","outputMax",-1,1);
-                    result=math(0,result,math(0,omin,Value{{},-1,{},true},omax),omin);translated.insert(node);
+                    result=math(0,result,math(0,omin,Value{{},-1,{},true},omax),omin);if(result.valid)translated.insert(node);
                 }
             } else if(n.type=="pairBlend" && (Starts(attr,"ot") || Starts(attr,"outTranslate"))) {
                 int axis=std::string("xyz").find(char(std::tolower(attr.back())));if(axis<0 || axis>2)axis=0;
-                result=math(1,input(node,"it2","inTranslate2",axis,0),input(node,"it1","inTranslate1",axis,0),input(node,"w","weight",-1,0));translated.insert(node);
+                result=math(1,input(node,"it2","inTranslate2",axis,0),input(node,"it1","inTranslate1",axis,0),input(node,"w","weight",-1,0));if(result.valid)translated.insert(node);
             } else if(n.type=="blendColors" && (attr=="opr" || attr=="opg" || attr=="opb" || Starts(attr,"output"))) {
                 int axis=attr.back()=='r'||attr.back()=='R'?0:attr.back()=='g'||attr.back()=='G'?1:2;
                 result=math(1,input(node,"c1","color1",axis,axis==0?1:0),input(node,"c2","color2",axis,axis==2?1:0),input(node,"b","blender",-1,0.5));
-                translated.insert(node);
+                if(result.valid)translated.insert(node);
             } else if(n.type=="condition" && (Starts(attr,"oc") || Starts(attr,"outColor"))) {
                 const int axis=int(std::string("rgb").find(char(std::tolower(attr.back()))));const int op=int(Scalar(n,"op","operation",0));
                 if(axis>=0 && axis<3 && op>=0 && op<=5) {
@@ -2274,77 +2298,75 @@ public:
                 int axis=std::string("xyz").find(char(std::tolower(attr.back())));if(axis<0 || axis>2)axis=0;
                 int mode=int(Scalar(n,"op","operation",1));
                 auto a=input(node,"i1","input1",axis,0),b=input(node,"i2","input2",axis,1);
-                result=mode==0?a:math(mode==1?0:mode==2?2:3,a,b,Value{});translated.insert(node);
+                result=mode==0?a:math(mode==1?0:mode==2?2:3,a,b,Value{});if(result.valid)translated.insert(node);
             } else if(n.type=="reverse" && (Starts(attr,"o") || Starts(attr,"output"))) {
                 int axis=std::string("xyz").find(char(std::tolower(attr.back())));if(axis<0 || axis>2)axis=0;
-                result=math(0,input(node,"i","input",axis,0),Value{{},-1,{},true},Value{{},1,{},true});translated.insert(node);
+                result=math(0,input(node,"i","input",axis,0),Value{{},-1,{},true},Value{{},1,{},true});if(result.valid)translated.insert(node);
             } else if((n.type=="multDoubleLinear" || n.type=="addDoubleLinear") && (attr=="o" || attr=="output")) {
                 auto a=input(node,"i1","input1",-1,0),b=input(node,"i2","input2",-1,n.type=="multDoubleLinear"?1:0);
-                result=n.type=="multDoubleLinear"?math(0,a,b,Value{}):math(0,a,Value{{},1,{},true},b);translated.insert(node);
+                result=n.type=="multDoubleLinear"?math(0,a,b,Value{}):math(0,a,Value{{},1,{},true},b);if(result.valid)translated.insert(node);
             } else if(n.type=="unitConversion" && (attr=="o" || attr=="output")) {
-                result=math(0,input(node,"i","input",-1,0),input(node,"cf","conversionFactor",-1,1),Value{});translated.insert(node);
+                result=math(0,input(node,"i","input",-1,0),input(node,"cf","conversionFactor",-1,1),Value{});if(result.valid)translated.insert(node);
             } else if(!dag[node].IsEmpty() && Attr(n,attr)) {
                 bool connected=false;
                 for(auto &l:links)if(l.dst==node && l.src>=0 && l.in==attr) {result=output(l.src,l.out);connected=true;if(result.valid)l.used=true;break;}
                 if(!connected) {
                     auto a=stage->GetPrimAtPath(dag[node]).CreateAttribute(TfToken("avars:maya_"+Name(attr)),SdfValueTypeNames->Double);
-                    a.Set(Scalar(n,attr,{},0));result={a.GetPath(),0,{},true};
+                    a.Set(Scalar(n,attr,{},0));result=Value{a.GetPath()};
                 }
             }
             active.erase(key);cache[key]=result;return result;
         };
-        for(const auto &dest:scalarReads) {
-            auto value=output(dest.node,dest.attribute);auto attr=stage->GetAttributeAtPath(dest.destination);
-            if(!value.valid) {Warn("Maya scalar input requires translation: "+scene.nodes[dest.node].name+"."+dest.attribute);continue;}
-            if(value.path.IsEmpty())attr.Set(value.value);else attr.SetConnections({value.path});
-        }
         for(const auto &dest:scalarDestinations) {
             for(auto &l:links) if(l.dst==dest.node && l.src>=0 &&
                 (l.in==dest.attribute || l.in==(dest.attribute=="en"?"envelope":"weight"+dest.attribute.substr(1)))) {
                 auto value=output(l.src,l.out);
                 if(!value.valid) {Warn("deformer weight driver requires translation: "+scene.nodes[l.src].name+"."+l.out);continue;}
-                auto attr=stage->GetAttributeAtPath(dest.destination);
-                if(dest.attribute=="en" && !value.path.IsEmpty()) {
-                    // Exec value connections preserve their registered type.
-                    // Deformer weights consume float rather than Maya's double channels.
-                    value=math(17,value,Value{},Value{});
-                    value.path=stage->GetPrimAtPath(value.path.GetPrimPath()).CreateAttribute(TfToken("outputs:floatValue"),SdfValueTypeNames->Float).GetPath();
-                }
+                if(value.framed) {Warn("deformer weight measured on evaluated frames is unsupported: "+scene.nodes[l.src].name+"."+l.out);continue;}
+                auto attr=stage->GetAttributeAtPath(dest.destination);value=native.Property(value);
                 if(value.path.IsEmpty())attr.Set(float(value.value));
                 else if(dest.attribute=="en") {
                     auto mover=attr.GetPrim();SdfPathVector targets;mover.GetRelationship(TfToken("rigExec:moves")).GetTargets(&targets);
                     auto weight=rig.AddDynamicWeight("envelope_"+std::to_string(serial++),targets.at(0),{});
                     weight.SetRepresentation(TfToken("constant"));weight.SetRangePolicy(TfToken("clamp"));
-                    weight.GetPrim().GetAttribute(TfToken("inputs:driver")).SetConnections({value.path});
+                    NativeNodes::Connect(weight.GetPrim().GetAttribute(TfToken("inputs:driver")),value.path,true);
                     mover.GetRelationship(TfToken("rigExec:weightObject")).SetTargets({weight.GetPath()});
-                } else attr.SetConnections({value.path});
+                } else NativeNodes::Connect(attr,value.path,true);
                 l.used=true;
             }
         }
-        for(auto &l:links) {
-            if(l.src<0 || l.dst<0 || dag[l.dst].IsEmpty())continue;
-            auto dest=canonical(l.in);if(dest.size()==1 && std::string("trs").find(dest[0])==std::string::npos)continue;
-            if(dest.size()!=1 && !channel(dest))continue;
-            // Constraints are already represented by movers, not channel wires.
-            if(scene.nodes[l.src].type.find("Constraint")!=std::string::npos)continue;
-            for(int axis=0;axis<(dest.size()==1?3:1);++axis) {
-                auto from=l.out,to=dest;
-                if(dest.size()==1) {from+=scene.nodes[l.src].type=="blendColors"?"rgb"[axis]:"xyz"[axis];to+="xyz"[axis];}
-                auto value=output(l.src,from);if(!value.valid)continue;
-                int component=std::string("xyz").find(to[1]);
-                auto base=Vector(scene.nodes[l.dst],std::string(1,to[0]),to[0]=='t'?"translate":to[0]=='r'?"rotate":"scale",GfVec3d(to[0]=='s'?1:0))[component];
-                if(to[0]=='r' && scene.angularUnit=="rad")base*=180.0/3.14159265358979323846;
-                if(to[0]!='s' && base!=0)value=math(0,value,Value{{},1,{},true},Value{{},-base,{},true});
-                if(to[0]=='s' && base!=1 && !absoluteScales.count({l.dst,to[1]})) {
-                    if(base==0) {Warn("connected scale has zero static base: "+scene.nodes[l.dst].name);continue;}
-                    value=math(2,value,Value{{},base,{},true},Value{});
-                }
-                auto target=stage->GetPrimAtPath(dag[l.dst]);auto a=target.GetAttribute(TfToken("avars:"+to));
-                if(value.path.IsEmpty())a.Set(value.value);else a.SetConnections({value.path});
+        std::map<std::pair<int,std::string>,Value> driven;
+        for(size_t i=0;i<dag.size();++i)if(!dag[i].IsEmpty())for(const char *attr:{"tx","ty","tz","rx","ry","rz","sx","sy","sz"}) {
+            const int node=int(i);size_t at=0;const auto value=driver(node,attr,&at);if(!value.valid)continue;
+            if(value.framed) {
+                SdfPathVector posed;stage->GetPrimAtPath(dag[i]).GetAttribute(TfToken("posed:space")).GetConnections(&posed);
+                if(attr[0]=='r' || !posed.empty()) {Warn("channel driven by a number measured on evaluated frames is unsupported: "+scene.nodes[node].name+"."+attr);continue;}
+                // Such a number is a matrix, which only a composed stack can take in.
+                if(!compositions.count(node))AddComposition(node,-1,false);
+            }
+            driven[{node,attr}]=value;links[at].used=true;
+        }
+        for(const auto &entry:driven) {
+            const int node=entry.first.first;const auto &to=entry.first.second;auto value=entry.second;const auto target=stage->GetPrimAtPath(dag[node]);
+            if(!value.providers.empty()) {
                 auto deps=target.CreateRelationship(TfToken("maya:channelInputs"));SdfPathVector providers;deps.GetTargets(&providers);providers.insert(providers.end(),value.providers.begin(),value.providers.end());deps.SetTargets(providers);
-                l.used=true;
             }
+            if(compositions.count(node))continue;
+            const double base=rest(node,to);
+            if(to[0]!='s')value=math(0,value,Value{{},1},Value{{},-base});
+            else if(base==0) {Warn("connected scale has zero static base: "+scene.nodes[node].name);continue;}
+            else value=math(2,value,Value{{},base},Value{});
+            value=native.Property(value);auto avar=target.GetAttribute(TfToken("avars:"+to));
+            if(value.path.IsEmpty())avar.Set(value.value);else NativeNodes::Connect(avar,value.path,true);
         }
+        const Channel channelOf=[&](int node,const std::string &attr) {
+            if(attr.size()==2)return channelValue(node,attr);
+            auto value=output(node,attr);if(value.valid)return value;
+            Warn("Maya scalar input requires translation: "+scene.nodes[node].name+"."+attr);
+            return Value{{},InverseScale(node)[int(std::string("xyz").find(attr.back()))]};
+        };
+        for(const auto &entry:compositions)Compose(entry.first,entry.second,channelOf);
+        for(const auto &entry:constraintRotationSources)ConstraintRotation(entry.first,entry.second,channelOf);
     }
     void Run(bool metadataOnly,bool strict) {
         auto root=stage->GetPrimAtPath(SdfPath("/Rig")); stage->SetDefaultPrim(root);
