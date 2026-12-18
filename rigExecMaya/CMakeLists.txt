@@ -39,8 +39,15 @@ endif()
 # usdRig's runtime, the op graph it schedules with and the binary format it
 # reads (flatbuffers, LZMA-compressed): no USD in any of them. The runtime's
 # own sources, the movers built into it among them, come from the list
-# usdRig's build writes for builds outside it.
-file(STRINGS "${RIGEXEC_BUILD}/runtimeSources.txt" _rigexec_listed)
+# usdRig's build writes for builds outside it. The op registry and the
+# built-in op libraries, which every rig's operators run through, are listed
+# the same way.
+set(_rigexec_listed)
+foreach(_list IN ITEMS runtime evalCore opCore)
+    file(STRINGS "${RIGEXEC_BUILD}/${_list}Sources.txt" _sources)
+    list(APPEND _rigexec_listed ${_sources})
+endforeach()
+list(APPEND _rigexec_listed libs/rigExecBuiltins/builtins.cpp)
 file(STRINGS "${RIGEXEC_BUILD}/runtimeIncludes.txt" _rigexec_includes)
 set(_rigexec_runtime_sources)
 foreach(_source IN LISTS _rigexec_listed)
@@ -68,7 +75,12 @@ add_library(rigExecMayaRuntime STATIC ${_rigexec_runtime_sources})
 target_include_directories(rigExecMayaRuntime PUBLIC "${RIGEXEC_ROOT}/libs"
     "${RIGEXEC_ROOT}/thirdparty/flatbuffers/include" ${_rigexec_includes})
 target_include_directories(rigExecMayaRuntime PRIVATE "${_rigexec_lzma}")
-target_link_libraries(rigExecMayaRuntime PRIVATE rigExecMayaLzma)
+find_package(Threads REQUIRED)
+target_link_libraries(rigExecMayaRuntime PRIVATE rigExecMayaLzma Threads::Threads)
+if (WIN32)
+    # WaitOnAddress, which the op core's workers sleep on.
+    target_link_libraries(rigExecMayaRuntime PRIVATE Synchronization)
+endif()
 set_target_properties(rigExecMayaRuntime PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
 # The runtime's results must match usdRig's bit for bit.

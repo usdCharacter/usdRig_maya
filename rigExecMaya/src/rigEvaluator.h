@@ -25,8 +25,9 @@ class TaskPool;
 //
 // A frame is, in order: every mesh's points as f32 xyz in mesh order, then
 // every control's asset-space matrix as 16 f64 (row-major, row vectors, as
-// in Maya and USD), then every mesh's world matrix the same way, then every
-// shader matrix (an eye's projector and dials) in asset space.
+// in Maya and USD), then how opaque every control's guide is as one f64,
+// then every mesh's world matrix like the controls', then every shader
+// matrix (an eye's projector and dials) in asset space.
 struct RigSetup {
     std::string file;
     std::shared_ptr<const std::vector<uint8_t>> bytes;
@@ -36,6 +37,23 @@ struct RigSetup {
     // needs no override.
     std::vector<double> bakedValues;
     std::vector<std::string> controlPaths;
+    // How each control's guide fades, in control order (usdRig's
+    // guide:displayOpacity), or empty when none does: `opacity`, or with a
+    // dial, the dial's value (1 - it when inverted), never under `floor`.
+    // What the rig computes for the guide's own property comes before the
+    // dial's.
+    struct Guide {
+        std::string own, dial;
+        double opacity = 1.0, floor = 0.0;
+        bool invert = false;
+        bool operator==(const Guide &other) const
+        {
+            return own == other.own && dial == other.dial &&
+                   opacity == other.opacity && floor == other.floor &&
+                   invert == other.invert;
+        }
+    };
+    std::vector<Guide> guides;
     struct Mesh {
         std::string points;      // the moved property, "<mesh>.points"
         size_t count = 0;
@@ -52,6 +70,7 @@ struct RigSetup {
 
     size_t PointOffset(size_t mesh) const;
     size_t ControlMatricesOffset() const;
+    size_t GuideOpacitiesOffset() const;
     size_t MeshMatricesOffset() const;
     size_t ShaderMatricesOffset() const;
     size_t FrameSize() const;
@@ -95,6 +114,11 @@ public:
     bool Published(const std::vector<double> &values, const std::string &path,
                    std::vector<double> *out, std::string *error);
 
+    // What the last evaluation gave the properties at `paths`, NaN for one no
+    // part of the rig computes (a channel nothing revises).
+    std::vector<double>
+    PropertyValues(const std::vector<std::string> &paths) const;
+
     // Runs each evaluation's independent parts on `pool` (none: one
     // thread). The node's own evaluator uses the shared pool; the playback
     // fill's evaluators already run side by side, one thread each.
@@ -115,6 +139,9 @@ private:
               const std::vector<std::pair<std::string, double>> &overrides,
               std::string *error);
 
+    // How opaque each control's guide is, after a run with `values`.
+    void _GuideOpacities(const std::vector<double> &values, uint8_t *out);
+
     // The final frame the last run published for a control (or any other
     // provider) at `path`, as a row-vector matrix; false when none is.
     bool _ControlFrame(const std::string &path, double matrix[16]) const;
@@ -134,6 +161,10 @@ private:
     std::vector<std::string> _refusedPaths;
     // Where each mesh's points sit in the reader's point list, or -1.
     std::vector<long> _pointSlots;
+    // Each guide's own property and dial, in guide order, and the channel
+    // its dial is (-1 for none).
+    std::vector<std::string> _guidePaths;
+    std::vector<long> _guideChannels;
 };
 
 }  // namespace rigExecMaya

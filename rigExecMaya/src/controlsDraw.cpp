@@ -12,7 +12,9 @@
 // Clicking or marquee-selecting a drawn curve selects its control, as the
 // curve shape would; selected controls are drawn in Maya's selection
 // colours, the last selected as the lead. A curve is hidden with its
-// control (and its control's parents), and with Show > NURBS Curves.
+// control (and its control's parents), and with Show > NURBS Curves. It
+// fades with its control's guide as usdRig's does (an IK/FK switch, a
+// visibility dial): one faded out shows only while its control is selected.
 //
 // rigexec_maya.scene builds the node from the curve shapes and then hides
 // those; the curves are kept, so they can be shown again.
@@ -261,7 +263,8 @@ public:
         const std::vector<char> &visible = _visible;
 
         // Where each control is now, from the rig.
-        const uint8_t *frame = frames ? frames->Bytes(128) : nullptr;
+        // The controls' matrices, then how opaque each one's guide is.
+        const uint8_t *frame = frames ? frames->Bytes(136) : nullptr;
         const size_t count = frame ? frames->count : 0;
         MDagPath self;
         MDagPath::getAPathTo(_node, self);
@@ -283,16 +286,26 @@ public:
             }
         }
 
-        bool moved = false, recolored = false;
+        bool moved = false, recolored = false, transparent = false;
         for (Curve &curve : _curves) {
             MRenderItem *item = container.find(curve.name);
             if (!item) {
                 continue;
             }
-            const bool shown = !_hidden && frame &&
-                               curve.control < visible.size() &&
+            unsigned hash = 0;
+            bool isSelected = false;
+            double opacity = 0.0;
+            if (frame && curve.control < count &&
+                curve.control < _controls.size()) {
+                hash = MObjectHandle(_controls[curve.control].node())
+                           .hashCode();
+                isSelected = selected.count(hash) > 0;
+                std::memcpy(&opacity, frame + 128 * count + 8 * curve.control,
+                            sizeof(opacity));
+            }
+            const bool shown = !_hidden && curve.control < visible.size() &&
                                visible[curve.control] &&
-                               curve.control < count;
+                               (opacity > 0.0 || isSelected);
             if (shown != curve.shown) {
                 item->enable(shown);
                 curve.shown = shown;
@@ -313,12 +326,13 @@ public:
                 _Place(curve);
                 moved = true;
             }
-            const unsigned hash =
-                MObjectHandle(_controls[curve.control].node()).hashCode();
-            const float *color = curve.color;
-            if (selected.count(hash)) {
+            const float faded[4] = {curve.color[0], curve.color[1],
+                                    curve.color[2], float(opacity)};
+            const float *color = faded;
+            if (isSelected) {
                 color = hasLead && hash == lead ? kLeadColor : kSelectedColor;
             }
+            transparent = transparent || color[3] < 1.0f;
             if (std::memcmp(color, curve.drawnColor, sizeof(curve.drawnColor))) {
                 std::memcpy(curve.drawnColor, color, sizeof(curve.drawnColor));
                 for (size_t v = curve.first; v < curve.first + curve.count; ++v) {
@@ -326,6 +340,10 @@ public:
                 }
                 recolored = true;
             }
+        }
+        if (_drawnShader && transparent != _transparent) {
+            _drawnShader->setIsTransparent(transparent);
+            _transparent = transparent;
         }
         _Draw(container, moved, recolored);
     }
@@ -625,6 +643,7 @@ private:
             shaders->releaseShader(_drawnShader);
         }
         _drawnShader = shader;
+        _transparent = false;
         MRenderItem *drawn = MRenderItem::Create(
             kDrawnName, MRenderItem::NonMaterialSceneItem, MGeometry::kLines);
         drawn->setDrawMode(MGeometry::kAll);
@@ -668,6 +687,8 @@ private:
     size_t _lineCount = 0;
     bool _linesChanged = true;
     MShaderInstance *_drawnShader = nullptr;
+    // Whether that shader blends: only while a shown curve is faded.
+    bool _transparent = false;
 };
 
 }  // namespace

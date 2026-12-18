@@ -15,6 +15,7 @@ IK/FK limbs, space switches and TouchPose regions.
 """
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -279,6 +280,18 @@ class Exporter:
         orient = Gf.Matrix3d(Gf.Rotation(Gf.Quatd(
             get("guide:orient", Gf.Quatf(1.0)))))
         color = get("guide:displayColor", Gf.Vec3f(1.0, 1.0, 0.0))
+        # A custom shape is its own polylines, in the control's frame; usdRig
+        # draws none for a malformed one or when asked for geometry.
+        points, counts = get("guide:points", []), \
+            get("guide:curveVertexCounts", [])
+        curves, start = [], 0
+        if sum(counts) == len(points) and min(counts, default=0) >= 2 and \
+                get("guide:drawMode", "wire") == "wire" and \
+                all(math.isfinite(c) for p in points for c in p):
+            for count in counts:
+                curves.append([[float(c) for c in p]
+                               for p in points[start:start + count]])
+                start += count
         return {
             "shape": str(get("guide:shape", "circle")),
             "planeNormal": str(get("guide:planeNormal", "Y")),
@@ -290,6 +303,31 @@ class Exporter:
             "orient": [[float(orient[r][c]) for c in range(3)]
                        for r in range(3)],
             "color": [float(color[0]), float(color[1]), float(color[2])],
+            "curves": curves,
+            "opacity": self._GuideOpacity(prim, get),
+        }
+
+    def _GuideOpacity(self, prim, get):
+        """How opaque the guide is: a value, and, when a dial drives it, the
+        dial's property with the rule that reads it (usdRig's
+        guide:displayOpacity): 1 - dial when inverted, never below floor.
+        What the rig computes for the attribute itself (`own`) stands for the
+        dial."""
+        attr = prim.GetAttribute("guide:displayOpacity")
+        connections = attr.GetConnections() if attr else []
+        source = self.stage.GetAttributeAtPath(connections[0]) \
+            if connections else None
+        value = source.Get(self.time) if source else None
+        if value is None or not math.isfinite(value):
+            source, value = None, get("guide:displayOpacity", 1.0)
+        if not math.isfinite(value):
+            value = 1.0
+        return {
+            "value": float(value),
+            "source": str(source.GetPath()) if source else "",
+            "own": str(attr.GetPath()) if source else "",
+            "invert": bool(get("guide:displayOpacityInvert", False)),
+            "floor": float(get("guide:displayOpacityMin", 0.15)),
         }
 
     def Describe(self):
@@ -492,21 +530,29 @@ class Exporter:
 
     def Spaces(self):
         """{space attribute path: {"control": the control it places,
-        "writable": the channels of it a matched switch may write}}. The
-        rig publishes each control's match row per space
-        (spaces:matchValues)."""
+        "writable": the channels of it a matched switch may write, "also":
+        the other controls the same value places}}. The rig publishes each
+        control's match row per space (spaces:matchValues)."""
         try:
             import spaceMatch
         except ImportError:
             return {}
         spaces = {}
-        for active, switch in spaceMatch.Switches(self.stage).items():
-            if not switch.control.HasPrefix(self.rigPath):
+        for active, switches in spaceMatch.Switches(self.stage).items():
+            placed = [{"control": str(switch.control),
+                       "writable": list(switch.writable)}
+                      for switch in switches
+                      if switch.control.HasPrefix(self.rigPath)]
+            if not placed:
                 continue
-            labels = self._SpaceLabels().get(str(active), [])
-            spaces[str(active)] = {"control": str(switch.control),
-                                   "writable": list(switch.writable),
-                                   "labels": labels}
+            # The labels sit under the value each switch reads, which may be
+            # a proxy of the one written.
+            labels = next((found for found in map(
+                self._SpaceLabels().get,
+                [str(active)] + [str(s.active) for s in switches])
+                if found), [])
+            spaces[str(active)] = dict(placed[0], labels=labels,
+                                       also=placed[1:])
         return spaces
 
 

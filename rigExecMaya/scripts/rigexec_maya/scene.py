@@ -225,6 +225,15 @@ def _SetTables(node, description):
     shaderMatrices = _ShaderMatrices(description)[0]
     cmds.setAttr(node + ".shaderMatrixPath", len(shaderMatrices),
                  *shaderMatrices, type="stringArray")
+    # How each control's guide fades, so the drawn curves do too.
+    fades = [(c["guide"] or {}).get("opacity") or {} for c in controls]
+    cmds.setAttr(node + ".guidePath", 2 * len(fades),
+                 *[f.get(key, "") for f in fades for key in ("own", "source")],
+                 type="stringArray")
+    cmds.setAttr(node + ".guideRule",
+                 [float(v) for f in fades
+                  for v in (f.get("value", 1.0), f.get("floor", 0.0),
+                            f.get("invert", False))], type="doubleArray")
 
 
 def _ChannelSigns(description):
@@ -266,9 +275,13 @@ def _AddShape(transform, guide):
     guide orient, then offset."""
     shape = guide["shape"]
     sx, sy, sz = guide["scale"]
+    if not all(0.0 < s < float("inf") for s in (sx, sy, sz)):
+        # usdRig draws no guide for it either.
+        return
     ox, oy, oz = guide["offset"]
     r = guide.get("orient", [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
-    loops = _UnitShape(shape)
+    custom = shape == "custom" and "curves" in guide
+    loops = guide["curves"] if custom else _UnitShape(shape)
     if shape in ("circle", "box"):
         loops = [[_Plane(p, guide["planeNormal"]) for p in loop]
                  for loop in loops]
@@ -278,7 +291,8 @@ def _AddShape(transform, guide):
                    x * r[0][1] + y * r[1][1] + z * r[2][1] + oy,
                    x * r[0][2] + y * r[1][2] + z * r[2][2] + oz)
                   for x, y, z in sized]
-        curve = cmds.curve(degree=1, point=points + [points[0]])
+        curve = cmds.curve(degree=1,
+                           point=points if custom else points + [points[0]])
         curveShape = cmds.listRelatives(curve, shapes=True,
                                         fullPath=True)[0]
         cmds.setAttr(curveShape + ".overrideEnabled", 1)

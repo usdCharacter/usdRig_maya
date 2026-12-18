@@ -1,0 +1,22 @@
+#usda 1.0
+(
+    subLayers = [@usd/schema.usda@]
+)
+over "GLOBAL" (
+    customData = {
+        string libraryName = "usdMayaRigOpsSchema"
+        string libraryPath = "usdMayaRigOpsSchema"
+        string libraryPrefix = "RigExec"
+        bool skipCodeGeneration = true
+    }
+) {}
+
+class RigExecMayaFfd "RigExecMayaFfd" (
+    inherits = </Typed>
+    customData = { string className = "MayaFfd" }
+) {
+    int inputs:outside = 0
+    float[] inputs:pointWeights = []
+    rel rigExec:cage
+    rel rigExec:transform
+}

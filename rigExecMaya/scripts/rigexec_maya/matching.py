@@ -177,23 +177,30 @@ def SpaceOf(rig, path):
     """(space attribute path, switch) for the control at `path`, or (None,
     None)."""
     for attrPath, space in rig.spaces.items():
-        if space["control"] == path:
+        if any(placed["control"] == path for placed in _Placed(space)):
             return attrPath, space
     return None, None
 
 
+def _Placed(space):
+    """Every control the space's value places."""
+    return [space] + list(space.get("also") or ())
+
+
 def SpacePlan(rig, attrPath, space, value):
-    """{attribute path: value} that sets `attrPath` to `value` and keeps the
-    switched control where it is."""
-    control = space["control"]
-    values = Published(rig, control + ".spaces:matchValues")
+    """{attribute path: value} that sets `attrPath` to `value` and keeps
+    every control it switches where it is."""
     index = int(round(float(value)))
     stride = len(_CHANNELS)
-    if index < 0 or (index + 1) * stride > len(values):
-        raise RuntimeError("%s publishes no match for space %d"
-                           % (control.rpartition("/")[2], index))
-    row = dict(zip(_CHANNELS, values[index * stride:(index + 1) * stride]))
     plan = {attrPath: float(value)}
-    for name in space.get("writable") or ():
-        plan["%s.avars:%s" % (control, name)] = row[name]
+    for placed in _Placed(space):
+        control = placed["control"]
+        values = Published(rig, control + ".spaces:matchValues")
+        if index < 0 or (index + 1) * stride > len(values):
+            raise RuntimeError("%s publishes no match for space %d"
+                               % (control.rpartition("/")[2], index))
+        row = dict(zip(_CHANNELS,
+                       values[index * stride:(index + 1) * stride]))
+        for name in placed.get("writable") or ():
+            plan["%s.avars:%s" % (control, name)] = row[name]
     return plan
