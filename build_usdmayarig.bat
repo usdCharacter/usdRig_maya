@@ -35,7 +35,7 @@ if exist "%RIG%\bin\_vcvars.bat" (
 )
 
 if not exist "%RIGINSTALL%\lib\cmake\rigExec\rigExecConfig.cmake" (
-    if not exist "%RIG%\build\rigExecRigging.dll" (
+    if not exist "%RIG%\build\rigExecAuthoring.dll" (
         >&2 echo ERROR: no stock RigExec build at "%RIG%\build".
         >&2 echo        Run usdRig\bin\build_rigexec.bat first, or set
         >&2 echo        RIGINSTALL=^<stock-rigexec-install-prefix^>.

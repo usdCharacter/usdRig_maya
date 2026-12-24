@@ -1,6 +1,7 @@
 #include "rigEvaluator.h"
 #include "taskPool.h"
 
+#include "rigExecBuiltins/builtins.h"
 #include "rigExecRuntime/runtime.h"
 
 #include <maya/MProfiler.h>
@@ -32,10 +33,11 @@ Multiply(const double a[16], const double b[16], double out[16])
     std::memcpy(out, result, sizeof(result));
 }
 
+template <class Scalar>
 void
-CopyMatrix(const rigExec::RrMat4d &m, double out[16])
+CopyMatrix(const rigExec::RrMat4T<Scalar> &m, double out[16])
 {
-    std::memcpy(out, m._mtx, 16 * sizeof(double));
+    std::copy_n(m.data(), 16, out);
 }
 
 // A published point frame (origin, then the tips of its three axes) as a
@@ -43,10 +45,11 @@ CopyMatrix(const rigExec::RrMat4d &m, double out[16])
 void
 FrameMatrix(const rigExec::RrPointFrame &frame, double out[16])
 {
-    const rigExec::RrVec3d &origin = frame.points[0];
+    const rigExec::RrVec3r &origin = frame.points[0];
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-            out[r * 4 + c] = frame.points[size_t(r + 1)][c] - origin[c];
+            out[r * 4 + c] =
+                double(frame.points[size_t(r + 1)][c]) - double(origin[c]);
         }
         out[r * 4 + 3] = 0.0;
     }
@@ -102,6 +105,10 @@ RigEvaluator::Create(std::shared_ptr<const RigSetup> setup,
 {
     if (!setup || !setup->bytes || setup->bytes->empty()) {
         *error = "no rig file is loaded";
+        return nullptr;
+    }
+    // The rig's operators are looked up in the process's op registry.
+    if (!rigExec::RigExecEnsureBuiltinRegistry(error)) {
         return nullptr;
     }
     std::unique_ptr<RigEvaluator> evaluator(new RigEvaluator());
@@ -261,7 +268,7 @@ RigEvaluator::Evaluate(const std::vector<double> &values,
         offset += 128;
     }
 
-    std::map<std::string, const rigExec::RrMat4d *> providers;
+    std::map<std::string, const rigExec::RrMat4r *> providers;
     for (const auto &xform : _reader->GetProviderXforms()) {
         providers[xform.path] = &xform.matrix;
     }
@@ -352,15 +359,17 @@ RigEvaluator::Published(const std::vector<double> &values,
     if (name == "outputs:ikValues" || name == "outputs:fkValues") {
         for (const auto &match : _reader->GetIkFkMatches()) {
             if (match.path == prim) {
-                *out = name == "outputs:ikValues" ? match.ikValues
-                                                  : match.fkValues;
+                const auto &found = name == "outputs:ikValues"
+                                        ? match.ikValues
+                                        : match.fkValues;
+                out->assign(found.begin(), found.end());
                 return true;
             }
         }
     } else if (name == "spaces:matchValues") {
         for (const auto &match : _reader->GetSpaceMatches()) {
             if (match.path == prim) {
-                *out = match.values;
+                out->assign(match.values.begin(), match.values.end());
                 return true;
             }
         }
