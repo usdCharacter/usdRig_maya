@@ -103,6 +103,16 @@ The plug-in is written to `plug-ins/`, or to `RIGEXEC_MAYA_PLUGIN_DIR` when
 that is set. `MAYA_DEVKIT_LOCATION` may also be set in the environment
 instead.
 
+## Test
+
+From the sidecar root, the first needs any Python; the second loads a rig in
+Maya, with this directory on `MAYA_MODULE_PATH` and `RIGEXEC_ROOT` set:
+
+```bat
+python tests\testControlUnits.py
+mayapy tests\testControlUnitsMaya.py ..\usdRig\examples\biped\Biped_stack.usda
+```
+
 ## Use
 
 For a step-by-step setup of the biped, from building usdRig onward, see
@@ -178,6 +188,11 @@ through a `rigExecHoverPicker` locator, which loading it adds to the scene.
   attributes.
 - Avars that a mover writes are not exposed, because overriding them would
   freeze the rig.
+- The Maya matrix of a control with its own units is scaled by them,
+  negatively when it is mirrored. A Maya node constrained to its scale or
+  parented under it inherits that scale.
+- A control whose own channel also drives its parent, such as the biped's
+  `BrowTense` in Y, moves with that parent too and drifts off the drag.
 - Control shapes come from `guide:shape`, not from authored curves.
 - An IK limb bends only at its hinge, so an FK pose that bends the elbow or
   knee off its hinge axis can't be matched exactly in IK.
