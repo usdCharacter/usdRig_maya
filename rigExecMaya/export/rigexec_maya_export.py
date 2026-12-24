@@ -62,12 +62,11 @@ class Exporter:
     # -- description ---------------------------------------------------
 
     def _Collect(self):
-        written = set()
-        for prim in self.stage.Traverse():
-            rel = prim.GetRelationship("rigExec:moves")
-            if rel:
-                for target in rel.GetTargets():
-                    written.add(target)
+        # Imported once the stage has loaded the schema types it looks up.
+        import gizmoFrames
+        # A control's normalization movers convert what the animator sets and
+        # do not count as writing it.
+        written = gizmoFrames.RigWritten(self.stage)
         rest = self.rig.evaluate(BAKE_FRAME)
         framed = set(rest.control_paths())
         providers = set(rest.provider_paths())
@@ -97,6 +96,10 @@ class Exporter:
                 # same way (the effective angle is the value times this).
                 "rotationSign": [-1.0 if float(v) < 0.0 else 1.0
                                  for v in (sign or (1.0, 1.0, 1.0))],
+                # Rig units per control unit of tx ty tz, and the sign of
+                # rx ry rz.
+                "normalization": [float(v) for v in
+                                  rigexec.control_normalization(prim).factors],
                 "guide": self._Guide(prim),
             })
             for attr in prim.GetAttributes():

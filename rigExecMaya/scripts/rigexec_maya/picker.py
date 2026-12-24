@@ -85,7 +85,7 @@ class Rig(object):
         self.node = node
         self.pickers = []
         self.controls = {}          # rig prim path -> Maya control
-        self.controlInfo = {}       # rig prim path -> rotation order, sign
+        self.controlInfo = {}       # rig prim path -> its rigData entry
         self.controlPaths = []      # control index -> rig prim path
         self.limbs = []
         self.spaces = {}
@@ -141,17 +141,10 @@ class Rig(object):
         return cmds.getAttr(plug)
 
     def Sign(self, attrPath):
-        """-1 when `<prim path>.<attribute>` is a mirrored rotation: the
-        rig turns it by minus its value, so Maya's channel holds the value
-        times -1 and the manipulator turns the control the way it is
-        dragged."""
+        """-1 when Maya's channel holds `<prim path>.<attribute>` times -1
+        (scene.ChannelSign), else 1."""
         primPath, _, attr = attrPath.rpartition(".")
-        axis = ("avars:rx", "avars:ry", "avars:rz").index(attr) \
-            if attr in ("avars:rx", "avars:ry", "avars:rz") else None
-        if axis is None:
-            return 1.0
-        sign = (self.controlInfo.get(primPath) or {}).get("rotationSign")
-        return -1.0 if sign and float(sign[axis]) < 0.0 else 1.0
+        return _scene.ChannelSign(self.controlInfo.get(primPath) or {}, attr)
 
     def PathOf(self, node):
         """The rig path of a Maya control, or None."""

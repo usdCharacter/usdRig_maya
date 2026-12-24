@@ -45,6 +45,13 @@ def Published(rig, path):
     return list(values)
 
 
+def _ControlUnits(rig, control, channel, value):
+    """`value`, in the units the rig reads `control`'s `channel` in, as the
+    avar's own number (usdRig's gizmoFrames.ControlUnits)."""
+    factors = (rig.controlInfo.get(control) or {}).get("normalization")
+    return value / factors[_CHANNELS.index(channel)] if factors else value
+
+
 def Plan(rig, attrPath, value):
     """{attribute path: value} that sets the switch `attrPath` to `value`
     and keeps the pose still. `rig` is a picker.Rig. A switch that is
@@ -97,7 +104,7 @@ def LimbPlan(rig, limb, toIk):
         for name, number in zip(names, numbers):
             path = "%s.avars:%s" % (control, name)
             if path in writable:
-                plan[path] = float(number)
+                plan[path] = _ControlUnits(rig, control, name, float(number))
 
     def channel(path, number):
         if path and path in writable:
@@ -202,5 +209,6 @@ def SpacePlan(rig, attrPath, space, value):
         row = dict(zip(_CHANNELS,
                        values[index * stride:(index + 1) * stride]))
         for name in placed.get("writable") or ():
-            plan["%s.avars:%s" % (control, name)] = row[name]
+            plan["%s.avars:%s" % (control, name)] = _ControlUnits(
+                rig, control, name, row[name])
     return plan

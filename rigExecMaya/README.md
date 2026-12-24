@@ -175,6 +175,8 @@ through a `rigExecHoverPicker` locator, which loading it adds to the scene.
   attributes.
 - Avars that a mover writes are not exposed, because overriding them would
   freeze the rig.
+- A control the rig normalizes, such as the biped's face controls, moves by
+  its own units: dragged ten units, it travels ten times its factor.
 - Control shapes come from `guide:shape`, not from authored curves.
 - An IK limb bends only at its hinge, so an FK pose that bends the elbow or
   knee off its hinge axis can't be matched exactly in IK.
