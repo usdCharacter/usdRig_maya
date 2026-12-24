@@ -178,6 +178,7 @@ public:
     static MObject aRigFile, aBakeFrame, aChannelPath, aControlPath;
     static MObject aMeshPoints, aMeshProvider, aMeshLocal, aMeshWorld;
     static MObject aAssetToWorld, aShaderMatrixPath;
+    static MObject aGuidePath, aGuideRule;
     static MObject aOutShaderMatrix, aOutShaderValue;
     static MObject aOutMesh, aOutMeshMatrix, aOutControlMatrix;
     static MObject aOutMeshFrame, aOutFrame, aOutControlFrames;
@@ -228,6 +229,8 @@ private:
         std::vector<double> sign;
         size_t controlMatricesOffset = 0, meshMatricesOffset = 0, size = 0;
         size_t shaderMatricesOffset = 0, shaderCount = 0;
+        // Whether a channel may fade a control's guide.
+        bool guidesFade = false;
         std::vector<size_t> pointOffset;
     };
 
@@ -335,6 +338,7 @@ MObject RigExecRigNode::aStagePath, RigExecRigNode::aRigPath,
     RigExecRigNode::aControlPath, RigExecRigNode::aMeshPoints,
     RigExecRigNode::aMeshProvider, RigExecRigNode::aMeshLocal,
     RigExecRigNode::aMeshWorld, RigExecRigNode::aAssetToWorld,
+    RigExecRigNode::aGuidePath, RigExecRigNode::aGuideRule,
     RigExecRigNode::aOutMesh,
     RigExecRigNode::aOutMeshMatrix, RigExecRigNode::aOutControlMatrix,
     RigExecRigNode::aOutMeshFrame, RigExecRigNode::aOutFrame,
@@ -391,6 +395,11 @@ RigExecRigNode::initialize()
                                  MFnData::kDoubleArray);
     aShaderMatrixPath = typed.create("shaderMatrixPath", "smp",
                                      MFnData::kStringArray);
+    // How each control's guide fades (see RigSetup::Guide): its own property
+    // and its dial, both empty without one; and the opacity without one, the
+    // floor, and 1 when inverted.
+    aGuidePath = typed.create("guidePath", "gdp", MFnData::kStringArray);
+    aGuideRule = typed.create("guideRule", "gdr", MFnData::kDoubleArray);
 
     aOutMesh = typed.create("outMesh", "om", MFnData::kMesh);
     typed.setArray(true);
@@ -420,7 +429,8 @@ RigExecRigNode::initialize()
                               aMeshPointCount, aRigFile,
                               aBakeFrame, aChannelPath, aControlPath,
                               aMeshPoints, aMeshProvider, aMeshLocal,
-                              aMeshWorld, aAssetToWorld, aShaderMatrixPath};
+                              aMeshWorld, aAssetToWorld, aShaderMatrixPath,
+                              aGuidePath, aGuideRule};
     aOutMeshFrame = typed.create("outMeshFrame", "omf", FrameData::id);
     typed.setArray(true);
     typed.setUsesArrayDataBuilder(true);
@@ -541,13 +551,17 @@ RigExecRigNode::_ReadTables(MDataBlock &data, Tables *tables)
         offset += size_t(count) * 12;
     }
     tables->controlMatricesOffset = offset;
-    offset += controls * 128;
+    // Each control's matrix, then how opaque each guide is.
+    offset += controls * 136;
     tables->meshMatricesOffset = offset;
     offset += tables->pointCount.size() * 128;
     tables->shaderMatricesOffset = offset;
     tables->shaderCount = StringArray(data, aShaderMatrixPath).size();
     offset += tables->shaderCount * 128;
     tables->size = offset;
+    for (const std::string &path : StringArray(data, aGuidePath)) {
+        tables->guidesFade = tables->guidesFade || !path.empty();
+    }
     return true;
 }
 
@@ -812,9 +826,26 @@ RigExecRigNode::_Load(MDataBlock &data, const Tables &tables,
     std::vector<std::string> channels = StringArray(data, aChannelPath);
     std::vector<std::string> shaderMatrices =
         StringArray(data, aShaderMatrixPath);
+    const std::vector<std::string> guidePaths = StringArray(data, aGuidePath);
+    const std::vector<double> guideRules = DoubleArray(data, aGuideRule);
+    std::vector<RigSetup::Guide> guides(guideRules.size() / 3);
+    if (guideRules.size() != guides.size() * 3 ||
+        guidePaths.size() != guides.size() * 2 ||
+        (!guides.empty() && guides.size() != tables.parent.size())) {
+        *error = "the rig tables do not agree";
+        return false;
+    }
+    for (size_t c = 0; c < guides.size(); ++c) {
+        guides[c].own = guidePaths[2 * c];
+        guides[c].dial = guidePaths[2 * c + 1];
+        guides[c].opacity = guideRules[3 * c];
+        guides[c].floor = guideRules[3 * c + 1];
+        guides[c].invert = guideRules[3 * c + 2] != 0.0;
+    }
     if (_setup && _evaluator && _setup->file == file &&
         _setup->channelPaths == channels &&
-        _setup->shaderMatrices == shaderMatrices) {
+        _setup->shaderMatrices == shaderMatrices &&
+        _setup->guides == guides) {
         return true;
     }
     _pool.reset();
@@ -849,6 +880,7 @@ RigExecRigNode::_Load(MDataBlock &data, const Tables &tables,
     setup->shaderMatrices = std::move(shaderMatrices);
     setup->bakedValues = tables.defaults;
     setup->controlPaths = StringArray(data, aControlPath);
+    setup->guides = std::move(guides);
     const std::vector<std::string> points = StringArray(data, aMeshPoints);
     const std::vector<std::string> providers =
         StringArray(data, aMeshProvider);
@@ -1183,7 +1215,8 @@ RigExecRigNode::_AddReach(const MPlug &plug, MPlugArray &affected)
                 element(aOutControlMatrix, uint32_t(c));
             }
         }
-        if (!reach.controls.empty()) {
+        // The runtime does not tell which channels fade a guide.
+        if (!reach.controls.empty() || tables.guidesFade) {
             plugs.append(MPlug(self, aOutControlFrames));
         }
         for (const uint32_t sh : reach.shaders) {

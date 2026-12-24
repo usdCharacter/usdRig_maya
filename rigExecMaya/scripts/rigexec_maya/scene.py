@@ -168,7 +168,8 @@ def _StoreRigData(description, node):
         "pickers": description.get("pickers") or [],
         "controls": [{"path": c["path"], "name": c["name"],
                       "rotationOrder": c["rotationOrder"],
-                      "rotationSign": c.get("rotationSign") or [1, 1, 1]}
+                      "rotationSign": c.get("rotationSign") or [1, 1, 1],
+                      "normalization": c.get("normalization") or [1] * 6}
                      for c in description["controls"]],
         "channels": [[c["control"], c["attr"]]
                      for c in description["channels"]],
@@ -225,22 +226,35 @@ def _SetTables(node, description):
     shaderMatrices = _ShaderMatrices(description)[0]
     cmds.setAttr(node + ".shaderMatrixPath", len(shaderMatrices),
                  *shaderMatrices, type="stringArray")
+    # How each control's guide fades, so the drawn curves do too.
+    fades = [(c["guide"] or {}).get("opacity") or {} for c in controls]
+    cmds.setAttr(node + ".guidePath", 2 * len(fades),
+                 *[f.get(key, "") for f in fades for key in ("own", "source")],
+                 type="stringArray")
+    cmds.setAttr(node + ".guideRule",
+                 [float(v) for f in fades
+                  for v in (f.get("value", 1.0), f.get("floor", 0.0),
+                            f.get("invert", False))], type="doubleArray")
+
+
+def ChannelSign(control, attr):
+    """-1 for a mirrored translation or rotation channel of `control` (its
+    description), else 1. The rig moves a mirrored control by minus its
+    avar, so the Maya channel holds the avar times -1: Maya's manipulator
+    then moves the control the way it is dragged, as usdview's does."""
+    if attr not in _TRS[:6]:
+        return 1.0
+    index = _TRS.index(attr)
+    sign = float((control.get("normalization") or [1] * 6)[index])
+    if index >= 3:
+        sign *= float((control.get("rotationSign") or (1, 1, 1))[index - 3])
+    return -1.0 if sign < 0.0 else 1.0
 
 
 def _ChannelSigns(description):
-    """-1 for each mirrored rotation channel, else 1. The rig turns a
-    mirrored control by minus its avar, so the Maya channel holds the avar
-    times -1: Maya's manipulator then turns the control the way it is
-    dragged, as usdview's does."""
-    axes = ("avars:rx", "avars:ry", "avars:rz")
-    signs = []
-    for channel in description["channels"]:
-        sign = description["controls"][channel["control"]].get(
-            "rotationSign") or (1, 1, 1)
-        signs.append(-1.0 if channel["attr"] in axes and
-                     float(sign[axes.index(channel["attr"])]) < 0.0
-                     else 1.0)
-    return signs
+    return [ChannelSign(description["controls"][channel["control"]],
+                        channel["attr"])
+            for channel in description["channels"]]
 
 
 # -- controls ---------------------------------------------------------------
@@ -266,9 +280,13 @@ def _AddShape(transform, guide):
     guide orient, then offset."""
     shape = guide["shape"]
     sx, sy, sz = guide["scale"]
+    if not all(0.0 < s < float("inf") for s in (sx, sy, sz)):
+        # usdRig draws no guide for it either.
+        return
     ox, oy, oz = guide["offset"]
     r = guide.get("orient", [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
-    loops = _UnitShape(shape)
+    custom = shape == "custom" and "curves" in guide
+    loops = guide["curves"] if custom else _UnitShape(shape)
     if shape in ("circle", "box"):
         loops = [[_Plane(p, guide["planeNormal"]) for p in loop]
                  for loop in loops]
@@ -278,7 +296,8 @@ def _AddShape(transform, guide):
                    x * r[0][1] + y * r[1][1] + z * r[2][1] + oy,
                    x * r[0][2] + y * r[1][2] + z * r[2][2] + oz)
                   for x, y, z in sized]
-        curve = cmds.curve(degree=1, point=points + [points[0]])
+        curve = cmds.curve(degree=1,
+                           point=points if custom else points + [points[0]])
         curveShape = cmds.listRelatives(curve, shapes=True,
                                         fullPath=True)[0]
         cmds.setAttr(curveShape + ".overrideEnabled", 1)

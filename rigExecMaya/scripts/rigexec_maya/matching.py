@@ -45,6 +45,13 @@ def Published(rig, path):
     return list(values)
 
 
+def _ControlUnits(rig, control, channel, value):
+    """`value`, in the units the rig reads `control`'s `channel` in, as the
+    avar's own number (usdRig's gizmoFrames.ControlUnits)."""
+    factors = (rig.controlInfo.get(control) or {}).get("normalization")
+    return value / factors[_CHANNELS.index(channel)] if factors else value
+
+
 def Plan(rig, attrPath, value):
     """{attribute path: value} that sets the switch `attrPath` to `value`
     and keeps the pose still. `rig` is a picker.Rig. A switch that is
@@ -97,7 +104,7 @@ def LimbPlan(rig, limb, toIk):
         for name, number in zip(names, numbers):
             path = "%s.avars:%s" % (control, name)
             if path in writable:
-                plan[path] = float(number)
+                plan[path] = _ControlUnits(rig, control, name, float(number))
 
     def channel(path, number):
         if path and path in writable:
@@ -177,23 +184,31 @@ def SpaceOf(rig, path):
     """(space attribute path, switch) for the control at `path`, or (None,
     None)."""
     for attrPath, space in rig.spaces.items():
-        if space["control"] == path:
+        if any(placed["control"] == path for placed in _Placed(space)):
             return attrPath, space
     return None, None
 
 
+def _Placed(space):
+    """Every control the space's value places."""
+    return [space] + list(space.get("also") or ())
+
+
 def SpacePlan(rig, attrPath, space, value):
-    """{attribute path: value} that sets `attrPath` to `value` and keeps the
-    switched control where it is."""
-    control = space["control"]
-    values = Published(rig, control + ".spaces:matchValues")
+    """{attribute path: value} that sets `attrPath` to `value` and keeps
+    every control it switches where it is."""
     index = int(round(float(value)))
     stride = len(_CHANNELS)
-    if index < 0 or (index + 1) * stride > len(values):
-        raise RuntimeError("%s publishes no match for space %d"
-                           % (control.rpartition("/")[2], index))
-    row = dict(zip(_CHANNELS, values[index * stride:(index + 1) * stride]))
     plan = {attrPath: float(value)}
-    for name in space.get("writable") or ():
-        plan["%s.avars:%s" % (control, name)] = row[name]
+    for placed in _Placed(space):
+        control = placed["control"]
+        values = Published(rig, control + ".spaces:matchValues")
+        if index < 0 or (index + 1) * stride > len(values):
+            raise RuntimeError("%s publishes no match for space %d"
+                               % (control.rpartition("/")[2], index))
+        row = dict(zip(_CHANNELS,
+                       values[index * stride:(index + 1) * stride]))
+        for name in placed.get("writable") or ():
+            plan["%s.avars:%s" % (control, name)] = _ControlUnits(
+                rig, control, name, row[name])
     return plan

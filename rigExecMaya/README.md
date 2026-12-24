@@ -35,7 +35,9 @@ when that is set. A saved scene points at its rig's bake there.
 - one Maya transform per rig control, mirroring the control hierarchy. Only
   controls that author `guide:shape` get curves, drawn from their `guide:*`
   shape. Constraint, aim and helper transforms leave it unauthored and stay
-  plain transforms;
+  plain transforms. The drawn curves fade with the guide's
+  `guide:displayOpacity`: an IK/FK switch or a visibility dial hides them,
+  and a hidden control's show while it is selected;
 - rotate order set from `avars:rotationOrder`;
 - the translation, rotation and scale avars on Maya's own channels, and the
   other avars as keyable attributes of the same names (`avars:space` becomes
@@ -173,6 +175,8 @@ through a `rigExecHoverPicker` locator, which loading it adds to the scene.
   attributes.
 - Avars that a mover writes are not exposed, because overriding them would
   freeze the rig.
+- A control the rig normalizes, such as the biped's face controls, moves by
+  its own units: dragged ten units, it travels ten times its factor.
 - Control shapes come from `guide:shape`, not from authored curves.
 - An IK limb bends only at its hinge, so an FK pose that bends the elbow or
   knee off its hinge axis can't be matched exactly in IK.

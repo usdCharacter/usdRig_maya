@@ -40,16 +40,15 @@ CopyMatrix(const rigExec::RrMat4T<Scalar> &m, double out[16])
     std::copy_n(m.data(), 16, out);
 }
 
-// A published point frame (origin, then the tips of its three axes) as a
-// row-vector matrix: the three axis vectors, then the origin.
+// A published point frame (the origin, then its three axis vectors) as a
+// row-vector matrix: the axes, then the origin.
 void
 FrameMatrix(const rigExec::RrPointFrame &frame, double out[16])
 {
     const rigExec::RrVec3r &origin = frame.points[0];
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-            out[r * 4 + c] =
-                double(frame.points[size_t(r + 1)][c]) - double(origin[c]);
+            out[r * 4 + c] = frame.points[size_t(r + 1)][c];
         }
         out[r * 4 + 3] = 0.0;
     }
@@ -80,9 +79,15 @@ RigSetup::ControlMatricesOffset() const
 }
 
 size_t
-RigSetup::MeshMatricesOffset() const
+RigSetup::GuideOpacitiesOffset() const
 {
     return ControlMatricesOffset() + controlPaths.size() * 128;
+}
+
+size_t
+RigSetup::MeshMatricesOffset() const
+{
+    return GuideOpacitiesOffset() + controlPaths.size() * 8;
 }
 
 size_t
@@ -135,6 +140,19 @@ RigEvaluator::Create(std::shared_ptr<const RigSetup> setup,
     const auto published = evaluator->_reader->GetProviderFramePublications();
     for (size_t slot = 0; slot < published.size(); ++slot) {
         evaluator->_frameSlots.emplace(published[slot].path, slot);
+    }
+    if (setup->guides.size() == setup->controlPaths.size()) {
+        for (const RigSetup::Guide &guide : setup->guides) {
+            evaluator->_guidePaths.push_back(guide.own);
+            evaluator->_guidePaths.push_back(guide.dial);
+            const auto found =
+                std::find(setup->channelPaths.begin(),
+                          setup->channelPaths.end(), guide.dial);
+            evaluator->_guideChannels.push_back(
+                found == setup->channelPaths.end()
+                    ? -1
+                    : long(found - setup->channelPaths.begin()));
+        }
     }
     evaluator->_setup = std::move(setup);
     return evaluator;
@@ -267,6 +285,8 @@ RigEvaluator::Evaluate(const std::vector<double> &values,
         std::memcpy(out + offset, matrix, sizeof(matrix));
         offset += 128;
     }
+    _GuideOpacities(values, out + offset);
+    offset += setup.controlPaths.size() * 8;
 
     std::map<std::string, const rigExec::RrMat4r *> providers;
     for (const auto &xform : _reader->GetProviderXforms()) {
@@ -307,6 +327,42 @@ RigEvaluator::Evaluate(const std::vector<double> &values,
         }
     }
     return true;
+}
+
+// usdRig's guide:displayOpacity rule (libs/rigExecSchema/schema.usda): a
+// connected opacity draws its dial, 1 - it when inverted, never under the
+// floor; an unconnected one draws its value. Keep the two in step.
+void
+RigEvaluator::_GuideOpacities(const std::vector<double> &values, uint8_t *out)
+{
+    const RigSetup &setup = *_setup;
+    std::vector<double> opacities(setup.controlPaths.size(), 1.0);
+    if (!_guideChannels.empty()) {
+        const std::vector<double> computed = PropertyValues(_guidePaths);
+        for (size_t c = 0; c < opacities.size(); ++c) {
+            const RigSetup::Guide &guide = setup.guides[c];
+            opacities[c] = guide.opacity;
+            if (guide.dial.empty()) {
+                continue;
+            }
+            double dial = computed[2 * c];
+            if (std::isnan(dial)) {
+                dial = computed[2 * c + 1];
+            }
+            // A dial the rig does not compute is a channel, or holds still at
+            // the value it was exported with; the rule applies either way.
+            if (std::isnan(dial) && _guideChannels[c] >= 0) {
+                dial = values[size_t(_guideChannels[c])];
+            }
+            if (std::isnan(dial)) {
+                dial = guide.opacity;
+            }
+            const double floor = std::min(1.0, std::max(0.0, guide.floor));
+            opacities[c] = std::min(
+                1.0, std::max(floor, guide.invert ? 1.0 - dial : dial));
+        }
+    }
+    std::memcpy(out, opacities.data(), opacities.size() * 8);
 }
 
 bool
@@ -376,6 +432,35 @@ RigEvaluator::Published(const std::vector<double> &values,
     }
     *error = "the rig publishes no " + path;
     return false;
+}
+
+std::vector<double>
+RigEvaluator::PropertyValues(const std::vector<std::string> &paths) const
+{
+    std::vector<double> out(paths.size(),
+                            std::numeric_limits<double>::quiet_NaN());
+    if (paths.empty()) {
+        return out;
+    }
+    // In path order.
+    const auto &values = _reader->GetPropertyValues();
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const auto found = std::lower_bound(
+            values.begin(), values.end(), paths[i],
+            [](const auto &value, const std::string &path) {
+                return value.path < path;
+            });
+        if (found == values.end() || found->path != paths[i]) {
+            continue;
+        }
+        using Tag = rigExec::RrPropertyValue::Tag;
+        if (found->value.tag == Tag::Double) {
+            out[i] = found->value.f64;
+        } else if (found->value.tag == Tag::Float) {
+            out[i] = double(found->value.f32);
+        }
+    }
+    return out;
 }
 
 bool
