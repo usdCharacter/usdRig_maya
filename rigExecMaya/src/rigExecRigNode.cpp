@@ -95,6 +95,7 @@
 #include <maya/MVector.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <set>
 #include <chrono>
@@ -174,6 +175,7 @@ public:
     static const MTypeId id;
     static MObject aStagePath, aRigPath, aTime, aInLinear, aInAngle, aInMesh;
     static MObject aControlParent, aControlRotateOrder, aControlTrs;
+    static MObject aControlUnits;
     static MObject aChannelDefault, aChannelSign, aMeshPointCount;
     static MObject aRigFile, aBakeFrame, aChannelPath, aControlPath;
     static MObject aMeshPoints, aMeshProvider, aMeshLocal, aMeshWorld;
@@ -227,6 +229,7 @@ private:
         // -1 for a mirrored rotation channel: Maya holds the angle as it
         // turns the control, the rig the value it multiplies by -1.
         std::vector<double> sign;
+        std::vector<double> units;
         size_t controlMatricesOffset = 0, meshMatricesOffset = 0, size = 0;
         size_t shaderMatricesOffset = 0, shaderCount = 0;
         // Whether a channel may fade a control's guide.
@@ -331,7 +334,8 @@ MObject RigExecRigNode::aStagePath, RigExecRigNode::aRigPath,
     RigExecRigNode::aTime, RigExecRigNode::aInLinear,
     RigExecRigNode::aInAngle, RigExecRigNode::aInMesh,
     RigExecRigNode::aControlParent, RigExecRigNode::aControlRotateOrder,
-    RigExecRigNode::aControlTrs, RigExecRigNode::aChannelDefault,
+    RigExecRigNode::aControlTrs, RigExecRigNode::aControlUnits,
+    RigExecRigNode::aChannelDefault,
     RigExecRigNode::aChannelSign,
     RigExecRigNode::aMeshPointCount, RigExecRigNode::aRigFile,
     RigExecRigNode::aBakeFrame, RigExecRigNode::aChannelPath,
@@ -373,6 +377,8 @@ RigExecRigNode::initialize()
     aControlRotateOrder = typed.create("controlRotateOrder", "cro",
                                        MFnData::kIntArray);
     aControlTrs = typed.create("controlTrs", "ctr", MFnData::kIntArray);
+    aControlUnits = typed.create("controlUnits", "cun",
+                                 MFnData::kDoubleArray);
     aChannelDefault = typed.create("channelDefault", "chd",
                                    MFnData::kDoubleArray);
     aChannelSign = typed.create("channelSign", "chs",
@@ -424,7 +430,7 @@ RigExecRigNode::initialize()
 
     const MObject inputs[] = {aStagePath, aRigPath, aTime, aInLinear,
                               aInAngle, aInMesh, aControlParent,
-                              aControlRotateOrder, aControlTrs,
+                              aControlRotateOrder, aControlTrs, aControlUnits,
                               aChannelDefault, aChannelSign,
                               aMeshPointCount, aRigFile,
                               aBakeFrame, aChannelPath, aControlPath,
@@ -540,6 +546,15 @@ RigExecRigNode::_ReadTables(MDataBlock &data, Tables *tables)
         tables->sign[i] = signArray[i] < 0.0 ? -1.0 : 1.0;
     }
     const size_t controls = tables->parent.size();
+    // Scenes saved without units move their controls one to one.
+    MFnDoubleArrayData units(data.inputValue(aControlUnits).data());
+    const MDoubleArray unitArray = units.array();
+    tables->units.assign(controls * 3, 1.0);
+    if (unitArray.length() == controls * 3) {
+        for (unsigned i = 0; i < unitArray.length(); ++i) {
+            tables->units[i] = unitArray[i];
+        }
+    }
     if (tables->rotateOrder.size() != controls ||
         tables->trs.size() != controls * 9) {
         return false;
@@ -1037,7 +1052,19 @@ RigExecRigNode::_WriteControls(MDataBlock &data, const Tables &tables,
     const size_t controls = tables.parent.size();
     std::vector<MMatrix> frames(controls);
     for (size_t c = 0; c < controls; ++c) {
-        frames[c] = ReadMatrix(frame->data() + tables.controlMatricesOffset +
+        // Its transform is scaled by its units inside its own rotation and
+        // scale, so that the offset holds still while a channel changes and
+        // Maya's tools move it as far, and the way, they are dragged.
+        MMatrix units, mirror;
+        for (unsigned i = 0; i < 3; ++i) {
+            const double unit = tables.units[c * 3 + i];
+            units[i][i] = std::fabs(unit);
+            mirror[i][i] = unit < 0.0 ? -1.0 : 1.0;
+        }
+        MMatrix turn = _Trs(int(c), tables, values);
+        turn[3][0] = turn[3][1] = turn[3][2] = 0.0;
+        frames[c] = turn * units * turn.inverse() * mirror *
+                    ReadMatrix(frame->data() + tables.controlMatricesOffset +
                                128 * c);
     }
     MArrayDataHandle handle = data.outputArrayValue(aOutControlMatrix);

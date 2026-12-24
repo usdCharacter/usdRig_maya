@@ -75,7 +75,7 @@ def Build(description, name=None):
         cmds.connectAttr("%s.outControlMatrix[%d]" % (node, c),
                          control + ".offsetParentMatrix")
     _BuildMeshes(description, geoGroup, node, controlsGroup)
-    _BuildControlsDraw(node, controls, controlsGroup)
+    _BuildControlsDraw(description, node, controls, controlsGroup)
     _StoreRigData(description, node)
     cmds.select(clear=True)
     # The features that read the rig's data pick the new rig up.
@@ -101,7 +101,7 @@ def SetDrawControls(enabled):
         _ShowDrawn(drawer, enabled)
 
 
-def _BuildControlsDraw(node, controls, group):
+def _BuildControlsDraw(description, node, controls, group):
     """The rigExecControls node that draws the controls' curves: their
     points and colours, each curve's control, the controls themselves and
     the rig's poses."""
@@ -114,7 +114,10 @@ def _BuildControlsDraw(node, controls, group):
                 continue
             owners.append(c)
             counts.append(len(cvs))
-            points.extend(v for cv in cvs for v in cv)
+            # Drawn in the rig's own frame, which its units do not scale.
+            points.extend(v * u for cv in cvs
+                          for v, u in zip(cv, _Units(
+                              description["controls"][c])))
             colors.extend(cmds.getAttr(shape + ".overrideColorRGB")[0])
     transform = cmds.createNode("transform", name="controlCurves",
                                 parent=group, skipSelect=True)
@@ -169,7 +172,8 @@ def _StoreRigData(description, node):
         "controls": [{"path": c["path"], "name": c["name"],
                       "rotationOrder": c["rotationOrder"],
                       "rotationSign": c.get("rotationSign") or [1, 1, 1],
-                      "normalization": c.get("normalization") or [1] * 6}
+                      "normalization": c.get("normalization") or [1] * 6,
+                      "units": _Units(c)}
                      for c in description["controls"]],
         "channels": [[c["control"], c["attr"]]
                      for c in description["channels"]],
@@ -194,6 +198,8 @@ def _SetTables(node, description):
                  [_ROTATE_ORDER_INDEX.get(c["rotationOrder"], 0)
                   for c in controls], type="Int32Array")
     cmds.setAttr(node + ".controlTrs", trs, type="Int32Array")
+    cmds.setAttr(node + ".controlUnits",
+                 [u for c in controls for u in _Units(c)], type="doubleArray")
     cmds.setAttr(node + ".channelDefault",
                  [c["default"] for c in description["channels"]],
                  type="doubleArray")
@@ -237,17 +243,28 @@ def _SetTables(node, description):
                             f.get("invert", False))], type="doubleArray")
 
 
+def _Units(control):
+    """The distance a unit of each translation channel moves `control` (its
+    description). Its Maya transform is scaled by them, as a scaled parent
+    group would, so its channels hold the rig's own numbers and Maya's
+    manipulators still follow the drag."""
+    return control.get("units") or [1.0, 1.0, 1.0]
+
+
 def ChannelSign(control, attr):
-    """-1 for a mirrored translation or rotation channel of `control` (its
-    description), else 1. The rig moves a mirrored control by minus its
-    avar, so the Maya channel holds the avar times -1: Maya's manipulator
-    then moves the control the way it is dragged, as usdview's does."""
-    if attr not in _TRS[:6]:
+    """-1 for a rotation channel of `control` (its description) that the rig
+    turns the other way than its Maya transform does, else 1. The Maya
+    channel holds the avar times it: Maya's manipulator then turns the
+    control the way it is dragged, as usdview's does."""
+    if attr not in _TRS[3:6]:
         return 1.0
-    index = _TRS.index(attr)
-    sign = float((control.get("normalization") or [1] * 6)[index])
-    if index >= 3:
-        sign *= float((control.get("rotationSign") or (1, 1, 1))[index - 3])
+    axis = _TRS.index(attr) - 3
+    sign = float((control.get("rotationSign") or (1, 1, 1))[axis]) * \
+        float((control.get("normalization") or [1] * 6)[axis + 3])
+    # A transform negative on the other two axes turns the other way.
+    for other, unit in enumerate(_Units(control)):
+        if other != axis:
+            sign *= unit
     return -1.0 if sign < 0.0 else 1.0
 
 
@@ -269,15 +286,15 @@ def _BuildControls(description, group):
         cmds.setAttr(transform + ".rotateOrder",
                      _ROTATE_ORDER_INDEX.get(control["rotationOrder"], 0))
         if control["guide"] is not None:
-            _AddShape(transform, control["guide"])
+            _AddShape(transform, control["guide"], _Units(control))
         created.append(cmds.ls(transform, long=True)[0])
     return created
 
 
-def _AddShape(transform, guide):
+def _AddShape(transform, guide, units):
     """Curves for a control's guide shape, in its local frame: the unit
     shape turned to its plane, sized by its guide scale, turned by its
-    guide orient, then offset."""
+    guide orient, then offset. The transform's `units` are divided out."""
     shape = guide["shape"]
     sx, sy, sz = guide["scale"]
     if not all(0.0 < s < float("inf") for s in (sx, sy, sz)):
@@ -296,6 +313,7 @@ def _AddShape(transform, guide):
                    x * r[0][1] + y * r[1][1] + z * r[2][1] + oy,
                    x * r[0][2] + y * r[1][2] + z * r[2][2] + oz)
                   for x, y, z in sized]
+        points = [[v / u for v, u in zip(p, units)] for p in points]
         curve = cmds.curve(degree=1,
                            point=points if custom else points + [points[0]])
         curveShape = cmds.listRelatives(curve, shapes=True,

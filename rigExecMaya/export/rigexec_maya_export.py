@@ -100,6 +100,7 @@ class Exporter:
                 # rx ry rz.
                 "normalization": [float(v) for v in
                                   rigexec.control_normalization(prim).factors],
+                "units": self._Units(prim),
                 "guide": self._Guide(prim),
             })
             for attr in prim.GetAttributes():
@@ -174,6 +175,16 @@ class Exporter:
                 entry["eyeProjector"] = projectors[str(prim.GetPath())]
             self.meshes.append(entry)
         self.written = written
+
+    def _Units(self, prim):
+        """The distance a unit of tx, ty and tz moves the control along its
+        axes, negative when mirrored."""
+        scale = prim.GetAttribute("avars:unitScaleFactor")
+        scale = scale.Get(self.time) if scale else None
+        units = [float(1.0 if scale is None else scale) * float(factor)
+                 for factor in rigexec.control_normalization(prim).translate]
+        return units if all(u and math.isfinite(u) for u in units) \
+            else [1.0, 1.0, 1.0]
 
     def _ProviderOf(self, prim, providers, cache):
         """The nearest ancestor-or-self a constraint moves, and the prim's
